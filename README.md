@@ -34,3 +34,7 @@ serve a web interface to your own browser. No cloud service and no account.
 
 The first target is the Canon EOS Rebel T3i (EOS 600D) on Linux. Windows, macOS
 and other cameras may follow.
+
+## License
+
+GPL 3 or later. See [LICENSE](LICENSE).
