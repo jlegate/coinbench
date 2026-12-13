@@ -4,7 +4,9 @@ package camera
 import "errors"
 
 var (
-	ErrClosed = errors.New("camera is closed")
+	ErrClosed   = errors.New("camera is closed")
+	ErrNoCamera = errors.New("no camera found")
+	ErrBusy     = errors.New("camera is in use by another program")
 	// Drivers wrap ErrDisconnected when the camera is gone.
 	ErrDisconnected = errors.New("camera disconnected")
 )
