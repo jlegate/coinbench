@@ -7,7 +7,7 @@ package gphoto
 #cgo pkg-config: libgphoto2
 #include <gphoto2/gphoto2.h>
 
-// Only the port is set, so gp_camera_init finds the model for it.
+// Only the port is set, so gp_camera_init() finds the model for it.
 static int open_camera(Camera *cam, CameraList *found, int i) {
 	GPPortInfoList *ports;
 	GPPortInfo info;

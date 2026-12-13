@@ -151,7 +151,7 @@ func TestOpen(t *testing.T) {
 		start := time.Now()
 		cam, err := Open()
 		if round == 0 {
-			t.Logf("the first Open took %v", time.Since(start).Round(time.Millisecond))
+			t.Logf("the first Open() took %v", time.Since(start).Round(time.Millisecond))
 		}
 		switch expect {
 		case "open":
