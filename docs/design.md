@@ -379,9 +379,10 @@ The details will settle as each part is built. Bad input returns 400. Anything t
 would overwrite a file or profile, or start while a capture or calibration is
 running, returns 409.
 
-There's no login. The server only listens on 127.0.0.1, and it checks the `Host`
-and `Origin` headers, since any website open in the same browser could otherwise
-send requests to it and operate the camera.
+There's no login. The server only listens on 127.0.0.1, and it checks the `Host`,
+`Origin` and `Sec-Fetch-Site` headers, since any website open in the same browser could
+otherwise send requests to it and operate the camera. Links to the page from other sites
+still work.
 
 ## Testing
 
