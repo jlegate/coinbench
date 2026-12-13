@@ -1,0 +1,126 @@
+// Package web serves the coinbench page and its API on this computer only.
+package web
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"syscall"
+	"time"
+)
+
+const shutdownTimeout = 5 * time.Second
+
+//go:embed static
+var static embed.FS
+
+type Server struct{}
+
+func New() *Server {
+	return &Server{}
+}
+
+// Listen opens the port on 127.0.0.1. Port 0 picks a free one.
+func Listen(port int) (net.Listener, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return nil, fmt.Errorf("port %d is already in use: %w", port, err)
+	}
+	return ln, err
+}
+
+// Serve answers requests on ln until ctx is cancelled, then shuts down and
+// returns nil. It closes ln.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	port := ln.Addr().(*net.TCPAddr).Port
+	srv := &http.Server{Handler: localOnly(port, s.routes())}
+	served := make(chan error, 1)
+	go func() {
+		served <- srv.Serve(ln)
+	}()
+
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+	}
+	timeout, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(timeout); err != nil {
+		srv.Close()
+	}
+	<-served
+	return nil
+}
+
+func (s *Server) routes() http.Handler {
+	files, err := fs.Sub(static, "static")
+	if err != nil {
+		panic(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServerFS(files))
+	mux.HandleFunc("GET /api/status", s.status)
+	return mux
+}
+
+// localOnly refuses requests that other websites make through the user's
+// browser. They could operate the camera otherwise.
+func localOnly(port int, next http.Handler) http.Handler {
+	hosts := []string{
+		fmt.Sprintf("127.0.0.1:%d", port),
+		fmt.Sprintf("localhost:%d", port),
+	}
+	origins := []string{
+		"", // not sent
+		"http://" + hosts[0],
+		"http://" + hosts[1],
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !slices.Contains(hosts, r.Host) ||
+			!slices.Contains(origins, r.Header.Get("Origin")) ||
+			!allowedSite(r) {
+			http.Error(w, "coinbench only answers its own page", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// allowedSite covers what Origin doesn't. Browsers leave Origin out when
+// another site loads an image from here.
+func allowedSite(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+		return true
+	}
+	// A link to the page.
+	return r.URL.Path == "/" && r.Header.Get("Sec-Fetch-Dest") == "document"
+}
+
+type statusResponse struct {
+	Camera cameraStatus `json:"camera"`
+}
+
+type cameraStatus struct {
+	Connected bool `json:"connected"`
+}
+
+func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, statusResponse{})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	// An error here means that the browser is gone.
+	_ = json.NewEncoder(w).Encode(v)
+}
