@@ -1,0 +1,422 @@
+# coinbench design
+
+Status: proposed. Nothing is built yet.
+
+coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
+that match each other in exposure and color. It runs on the computer the camera
+is plugged into, and you use it from a browser.
+
+This covers version 1: a Canon EOS Rebel T3i (EOS 600D) on Linux.
+
+## Goals
+
+- Focus by hand using live view, with a magnified view.
+- Set the exposure and take photos without touching the camera.
+- Get the same background brightness and neutral color in every photo from one setup.
+- Get the exposure right in the camera, so the JPEG needs little correction.
+- Keep the RAW file as the original.
+
+Version 1 only corrects exposure and white balance. Cropping, rotating,
+background cleanup, focus stacking and uploading come later. Windows and macOS aren't
+planned.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Setup | One combination of lens, magnification, light position and background |
+| Profile | The saved settings and measurements for one setup |
+| Background | The plain surface around the coin, usually white paper |
+| Sampling region | The part of the background that coinbench measures |
+| Grey card | A photographic card that is known to be neutral |
+| Neutral | Equal red, green and blue, so no color tint |
+| Photo | One RAW capture. Live view frames are not photos |
+| RAW file | The CR2 file from the camera |
+| Clipped | Too bright to measure, because the sensor reached its limit |
+| Stop | A doubling or halving of brightness |
+| Photo record | A small file beside each RAW file with the settings used to correct it |
+| The page | The coinbench web page in your browser |
+
+## Before you start
+
+- Point the camera straight down from a copy stand.
+- Set the mode dial to M and the lens to MF. The computer can't change either one.
+- Use a continuous light, and don't move it during a session. You can tilt it to bring
+  out the relief, so one side of the frame may be brighter than the other.
+- Put the coin on a plain, light background. Raise the coin if you can, so its shadow
+  is soft.
+- Leave some bare background visible in every photo.
+- Have a grey card ready for each new setup.
+
+## Overview
+
+```
+ browser
+    |  HTTP on 127.0.0.1
+    v
+ web server ------> calibration ------> profiles (JSON)
+    |                   |
+    |                   +-------------> RAW processing (LibRaw)
+    v                                        ^
+ camera session                              |
+    |                                        |
+    v                                        |
+ camera driver (libgphoto2) --- RAW file ----+----> output files
+    |  USB
+    v
+   T3i
+```
+
+It's a single Go binary with the web page embedded. libgphoto2 and LibRaw are C
+libraries, called through cgo.
+
+| Package | Job |
+|---|---|
+| `cmd/coinbench` | Flags, startup, shutdown |
+| `internal/camera` | The `Camera` interface and a fake for tests |
+| `internal/camera/gphoto` | The libgphoto2 driver |
+| `internal/session` | Owns the camera, live view and commands |
+| `internal/raw` | Measures and renders RAW files with LibRaw |
+| `internal/calibrate` | Correction math and the exposure loop |
+| `internal/profile` | Loads and saves profiles |
+| `internal/output` | File names and safe writes |
+| `internal/web` | HTTP handlers and the page |
+
+cgo stays inside `gphoto` and `raw`. Everything else is plain Go and can be tested
+without a camera.
+
+## Camera
+
+### Why libgphoto2
+
+It supports this camera on Linux, including live view, RAW capture and settings.
+The alternatives don't fit: Canon's WiFi API needs a camera with WiFi, and the
+`gphoto2` command holds the USB connection for as long as it runs, so it can't
+change settings during live view.
+
+The `Camera` interface keeps libgphoto2 out of the rest of the code, so everything
+else can run against a fake camera. It starts small, and grows a method only when
+something needs it.
+
+### What the T3i does
+
+Measured on a T3i with firmware 1.0.2:
+
+| | |
+|---|---|
+| Live view | 1056x704 JPEG, 22 to 27 frames per second. The first frame takes about 1.4 s |
+| Magnified view | 1024x680 at 5x, one pixel per sensor pixel. Asking for 10x returns the same picture |
+| Magnified position | Top left corner of the area, in sensor pixels |
+| Shutter | 30 s to 1/4000 in 1/3 stops, changed in under 50 ms during live view |
+| ISO | Full stops, 100 to 12800 |
+| Photo | About 25 MB, 1.7 to 1.9 s on MF including the transfer |
+| Repeatability | Repeated photos differ by up to 0.07 stop |
+
+These affect the design:
+
+- The browser enlarges the 5x frame to show 10x.
+- coinbench steps the shutter through the list the camera reports, and doesn't
+  calculate speeds. The list uses rounded names such as `10.3` and `0.3`.
+- With the lens on AF, a photo takes about twice as long and the camera may refocus.
+  The camera reports its focus mode as `Manual` on MF, so coinbench checks and warns.
+- The orientation tag in the RAW file can be wrong when the camera points straight
+  down. coinbench ignores it.
+- coinbench downloads photos from the camera's memory. The camera doesn't write them
+  to its card.
+
+### Connecting
+
+Linux desktops that use gvfs mount a camera when you plug it in. That blocks every
+other program. If the camera is busy, coinbench:
+
+1. Looks for a gvfs mount of this camera.
+2. Unmounts it with `gio mount -u`. It never forces the unmount, so it doesn't
+   interrupt anyone copying files off the card.
+3. Tries to connect once more.
+
+Once coinbench has the camera, gvfs can't take it back. coinbench repeats these steps
+each time it reconnects.
+
+### Session
+
+libgphoto2 handles one operation at a time per camera. One goroutine owns the
+camera, and nothing else calls the driver. It loops:
+
+1. Run the next waiting command, if there is one.
+2. Otherwise, if anyone is watching, get a live view frame and publish it.
+3. Otherwise, wait.
+
+Each viewer only ever gets the newest frame. A slow browser skips frames and
+doesn't hold anyone up. Live view stops when nobody is watching, because it drains
+the battery.
+
+A command that fails returns its error to the caller and live view carries on. If
+the camera disconnects, waiting commands fail, the page shows it, and the session
+retries with increasing delays.
+
+## Exposure and color
+
+The background is the reference. It's in every photo, under the same light as the
+coin.
+
+All measurements use linear values from the RAW file, with the black level
+subtracted. They're fractions of the range before clipping: 0 is black and 1 is
+clipped. The camera has already processed its live view frames, so they're only good
+for a rough estimate.
+
+### What a profile stores
+
+Each setup has its own profile.
+
+```json
+{
+  "name": "20mm tube, infinity",
+  "samplingRegion": {"x": 0.03, "y": 0.30, "w": 0.10, "h": 0.40},
+  "target": 0.40,
+  "jpegLevel": 0.80,
+  "tint": {"r": 0.98, "b": 1.04},
+  "reference": {"r": 0.61, "b": 0.59},
+  "tolerance": 0.2,
+  "iso": "100",
+  "aperture": "8",
+  "shutter": "1/13"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `samplingRegion` | Where to measure the background, as fractions of the frame |
+| `target` | How bright the background should be in the RAW file (green) |
+| `jpegLevel` | How bright it should be in the JPEG, in linear light |
+| `tint` | The background's red and blue relative to the grey card. 1 is neutral |
+| `reference` | The background's red/green and blue/green in the photo that set the target |
+| `tolerance` | How close calibration has to get, in stops |
+| `iso`, `aperture`, `shutter` | Camera settings. Calibration updates the shutter |
+
+`target` and `jpegLevel` are separate because the background is usually white. It
+needs room below clipping in the RAW file, but should still look white in the JPEG.
+The page warns if the target is less than one stop below clipping.
+
+The values above are examples.
+
+### Setting up a profile
+
+1. Choose the ISO, the aperture and a starting shutter.
+2. Drag a rectangle over bare background to set the sampling region.
+3. Take a photo. Adjust the shutter and repeat until it looks right.
+4. Check the target. coinbench fills it in from the photo, and you can edit it.
+5. Put the grey card at coin height, with the background visible beside it.
+6. Take a photo of the card. coinbench works out the tint from it.
+
+coinbench accepts a sampling region that gets gradually brighter or darker. It refuses
+one with a shadow, a coin edge or clipped pixels in it.
+
+Steps 5 and 6 are optional, but a white background usually isn't neutral. Many papers
+have brighteners that make them slightly blue, and treating that as neutral turns the
+coin yellow. If you skip the grey card, coinbench assumes the background is neutral, and
+the page says so.
+
+```
+tint.r = (background.r / background.g) / (card.r / card.g)
+tint.b = (background.b / background.g) / (card.b / card.g)
+```
+
+### Calibrating
+
+Calibrate when the light or the camera has moved. coinbench then repeats these steps:
+
+1. Take a photo and measure the sampling region.
+2. Work out `error = log2(target / green)`, in stops.
+3. Stop if the error is within tolerance.
+4. Move the shutter by the error, rounded to the nearest step.
+
+If the sampling region is clipped, coinbench can't measure it. It makes the shutter one stop
+faster and tries again.
+
+coinbench doesn't change the ISO or the aperture. The tolerance defaults to 0.2 stop and
+can't go lower: 1/3 stop steps can leave an error of up to 1/6 stop, and photos vary a
+little on top of that.
+
+Calibration fails if it takes too many photos or the shutter runs out of range. The
+profile then stays as it was.
+
+coinbench can use live view for a rough first guess, because its brightness follows the
+shutter. That saves photos but isn't required.
+
+### Correcting each photo
+
+`measured` is the sampling region's red, green and blue in that photo. `adjust` is the per-coin
+adjustment in stops, normally 0.
+
+```
+red   = tint.r * measured.g / measured.r
+green = 1
+blue  = tint.b * measured.g / measured.b
+
+error = log2(target * 2^adjust / measured.g)
+gain  = (jpegLevel / target) * 2^error
+```
+
+The gain brightens the RAW data to the JPEG level, and corrects the small error that
+the shutter steps leave. coinbench turns off LibRaw's automatic brightness, since it
+would treat each photo differently. The page shows `error` and warns when it's large,
+because that usually means something moved.
+
+### Very bright or dark coins
+
+A shiny coin can clip even when the background is right, and nothing can fix that later.
+Use the per-coin adjustment for these. It changes the shutter by up to 3 stops either
+way, in 1/3 stops, and the correction above keeps the change. It resets to 0 when the
+coin id changes, so both sides of a coin match.
+
+The background gets lighter or darker with it, but its color doesn't change. With
+`jpegLevel` at 0.80, the background in the JPEG is (out of 255):
+
+| Adjustment | Background |
+|---|---|
+| 0 | 231 |
+| -1 stop | 170 |
+| -2 stops | 124 |
+| -3 stops | 89 |
+
+If the adjustment clips the background, coinbench can't measure that photo. A white
+background leaves room for about 1 stop brighter. Past that, coinbench:
+
+- uses the saved color for the white balance: `red = tint.r / reference.r` and
+  `blue = tint.b / reference.b`
+- assumes `error` is 0
+- shows a warning
+
+### Checking highlights
+
+For shiny coins, coinbench can suggest the adjustment. When you press "Check highlights",
+it repeats these steps, starting from the current adjustment:
+
+1. Take a photo and count the clipped pixels in the whole frame.
+2. Stop if there are few enough. Small glints on metal are normal, so the limit isn't 0.
+3. Make the adjustment one stop darker.
+
+It stops at -3 stops, and says so if the coin still clips there. You can accept the
+suggestion, change it or ignore it. coinbench doesn't keep these photos.
+
+This doesn't need to know where the coin is, because the background shouldn't clip. If
+the background clips, coinbench asks you to calibrate first.
+
+There's no equivalent for dark coins. Set those by hand.
+
+## Taking a photo
+
+When you press capture, coinbench:
+
+1. Checks the coin id, the side and the profile, and that the files don't exist yet.
+   It reports any problem before it takes the photo.
+2. Takes the photo and downloads the RAW file.
+3. Saves the RAW file.
+4. Measures the sampling region, then corrects and renders the photo.
+5. Saves the JPEG and the photo record next to the RAW file.
+
+If anything fails after step 3, coinbench keeps the RAW file. Without a profile, it stops
+after step 3.
+
+coinbench names the files `<id>-obverse` and `<id>-reverse`, ending in `.cr2` and `.jpg`.
+It writes to a temporary file and then renames it, so an interrupted save doesn't leave
+half a photo. The photo record has the same name, ending in `.json`.
+
+A coin id can't be empty or contain path separators or `..`. You have to
+confirm before coinbench replaces an existing photo.
+
+### Making a JPEG later
+
+You can make a JPEG from any saved RAW file, with or without a camera connected. Use it
+for photos taken without a profile, or to change the brightness without taking the photo
+again.
+
+The photo record holds a copy of the profile and the per-coin adjustment used for that
+photo:
+
+```json
+{
+  "profile": {"name": "20mm tube, infinity", "target": 0.40, "jpegLevel": 0.80},
+  "adjust": -1
+}
+```
+
+The real record has every profile field. It's a copy, so calibrating or editing the
+profile later doesn't change old photos. Without the adjustment, coinbench would treat a
+photo that was made darker on purpose as a mistake and correct it.
+
+To make a JPEG:
+
+1. Choose the photo.
+2. Keep the settings in the photo record, or choose a profile. If there's no record, you
+   have to choose one. It has to match the setup the photo was taken with.
+3. Change the JPEG brightness if you want to.
+4. Press "Make JPEG". Confirm if it replaces an existing one.
+
+coinbench then updates the photo record. It never changes the RAW file.
+
+## Web interface
+
+The page has live view, exposure controls, magnification, profile, coin id, side,
+per-coin adjustment and a capture button. It also lists saved photos, for making JPEGs
+later. Next to the magnified view is a number that rises as the picture gets
+sharper. To focus, move the camera until the number peaks.
+
+| Endpoint | Does |
+|---|---|
+| `GET /api/status` | Camera, battery, warnings, what's running |
+| `GET /live.mjpg` | Live view as MJPEG |
+| `GET`, `PUT /api/settings` | Exposure settings and the allowed choices |
+| `PUT /api/magnification` | Magnification and position |
+| `POST /api/captures` | Take a photo |
+| `POST`, `DELETE /api/highlights` | Start or cancel a highlight check |
+| `GET /api/photos` | List saved photos |
+| `POST /api/jpegs` | Make a JPEG from a saved RAW file |
+| `GET`, `POST`, `DELETE /api/profiles` | Manage profiles |
+| `POST`, `DELETE /api/calibration` | Start or cancel calibration |
+
+The details will settle as each part is built. Bad input returns 400. Anything that
+would overwrite a file or profile, or start while a capture or calibration is
+running, returns 409.
+
+There's no login. The server only listens on 127.0.0.1, and it checks the `Host`
+and `Origin` headers, since any website open in the same browser could otherwise
+send requests to it and operate the camera.
+
+## Testing
+
+- The fake camera serves generated frames and photos, and can fail or disconnect on
+  demand. The tests run everything above the driver against it, with the race
+  detector on.
+- The correction math is plain Go, tested with known inputs. Clipped, black and zero
+  measurements have to return errors, never infinity or NaN.
+- The LibRaw tests use a small generated RAW file, because a real one is too big to
+  keep in the repo.
+- The driver needs the real camera, so its PRs carry manual steps.
+- `-fake` runs the whole thing without a camera, for working on the page.
+
+## Build order
+
+1. Live view in the browser.
+2. Exposure controls, magnified view and taking photos.
+3. RAW file to corrected JPEG, including making one later.
+4. Calibration, per-coin adjustment and the highlight check.
+
+Each one is usable without the next.
+
+## License
+
+GPL 3 or later. Anyone can use, change and sell coinbench, but anyone who distributes a version of
+it has to share their source under the same license.
+
+LibRaw is LGPL 2.1 or CDDL 1.0. libgphoto2 is mostly LGPL, and Debian lists one file in
+its core (`exif.c`) as GPL 2 or later. Both can be used from a GPL 3 program.
+
+## Open questions
+
+- What generates the small RAW file for the tests? A minimal DNG is the likely
+  answer, but that hasn't been tried.
+- Should the JPEG carry a color profile and camera metadata? Go's JPEG encoder
+  writes neither.
+- How many clipped pixels should the highlight check allow? This needs testing with real
+  coins.
