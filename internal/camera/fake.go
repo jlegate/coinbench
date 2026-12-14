@@ -43,10 +43,14 @@ type Fake struct {
 	liveView     bool
 	frames       int
 	settings     map[Setting]string
+	zoom         float64
+	part         Part
 }
 
 func NewFake() *Fake {
 	return &Fake{
+		zoom: 1,
+		part: WholeFrame,
 		settings: map[Setting]string{
 			ISO:      "100",
 			Shutter:  "1/13",
@@ -67,7 +71,7 @@ func (f *Fake) Disconnect() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.disconnected = true
-	f.liveView = false
+	f.stop()
 }
 
 // LiveView reports whether live view is on.
@@ -106,8 +110,37 @@ func (f *Fake) StopLiveView() error {
 	if err := f.check(); err != nil {
 		return err
 	}
-	f.liveView = false
+	f.stop()
 	return nil
+}
+
+func (f *Fake) MagnificationChoices() []float64 {
+	return []float64{1, 5}
+}
+
+// SetMagnification only keeps the values for Magnification(). The frames
+// stay the same.
+func (f *Fake) SetMagnification(zoom, x, y float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.check(); err != nil {
+		return err
+	}
+	part, err := MagnifiedPart(f.MagnificationChoices(), zoom, x, y)
+	if err != nil {
+		return err
+	}
+	if zoom != 1 && !f.liveView {
+		return ErrLiveViewOff
+	}
+	f.zoom, f.part = zoom, part
+	return nil
+}
+
+func (f *Fake) Magnification() (float64, Part) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.zoom, f.part
 }
 
 func (f *Fake) Setting(s Setting) (string, []string, error) {
@@ -144,8 +177,14 @@ func (f *Fake) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closed = true
-	f.liveView = false
+	f.stop()
 	return nil
+}
+
+// stop needs f.mu held. Live view shows the whole frame when it comes back.
+func (f *Fake) stop() {
+	f.liveView = false
+	f.zoom, f.part = 1, WholeFrame
 }
 
 // check needs f.mu held.

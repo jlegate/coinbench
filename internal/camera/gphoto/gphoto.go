@@ -6,7 +6,9 @@ package gphoto
 /*
 #cgo pkg-config: libgphoto2
 #include <malloc.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <gphoto2/gphoto2.h>
 
 // Each look for a camera needs about 7 MB, and malloc() would keep that much
@@ -35,7 +37,8 @@ static int open_camera(Camera *cam, CameraList *found, int i) {
 	return rc < GP_OK ? rc : gp_camera_init(cam, NULL);
 }
 
-// value points to an int for a toggle, and is the string itself for a choice.
+// value points to an int for a toggle, and is the string itself for a choice
+// or a text.
 static int set_config(Camera *cam, const char *name, const void *value) {
 	CameraWidget *widget = NULL; // a get can succeed without a widget
 	int rc;
@@ -46,6 +49,17 @@ static int set_config(Camera *cam, const char *name, const void *value) {
 		rc = gp_camera_set_single_config(cam, name, widget, NULL);
 	gp_widget_free(widget);
 	return rc;
+}
+
+// keep_focus_line is a log function. It keeps the first debug line about the
+// camera's focus info that has a size in it, see sensorSize().
+static void keep_focus_line(GPLogLevel level, const char *domain, const char *str, void *line) {
+	if (*(char *)line == 0 && strstr(str, "d1d3") && strstr(str, "size="))
+		snprintf(line, 512, "%s", str);
+}
+
+static int log_focus_line(char *line) {
+	return gp_log_add_func(GP_LOG_DEBUG, keep_focus_line, line);
 }
 
 static int stop_live_view(Camera *cam) {
@@ -61,9 +75,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"io/fs"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -78,6 +94,13 @@ type driver struct {
 	// live is whether live view may be on. The camera can't be asked: its
 	// viewfinder setting still reads 1 after a stop.
 	live bool
+	// What live view shows, see Magnification(). The camera can't be asked
+	// about this either.
+	zoom float64
+	part camera.Part
+	// The whole frame in sensor pixels, or why it is not known.
+	sensor    image.Point
+	sensorErr error
 }
 
 // Open connects to the camera on USB and sets it to RAW. There has to be
@@ -113,6 +136,8 @@ func openOnce() (camera.Camera, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	log := logFocus()
+	defer log.stop()
 	if err := d.connect(); err != nil {
 		_ = d.Close()
 		return nil, d.port, err
@@ -121,6 +146,8 @@ func openOnce() (camera.Camera, string, error) {
 		_ = d.Close()
 		return nil, d.port, err
 	}
+	// Only magnifying needs it, so a camera that doesn't say can still be used.
+	d.sensor, d.sensorErr = sensorSize(d.config, log.text)
 	return d, d.port, nil
 }
 
@@ -130,7 +157,37 @@ func newDriver() (*driver, error) {
 	if err := gpError("set up libgphoto2", int(C.gp_camera_new(&cam))); err != nil {
 		return nil, err
 	}
-	return &driver{cam: cam}, nil
+	return &driver{
+		cam:  cam,
+		zoom: 1,
+		part: camera.WholeFrame,
+	}, nil
+}
+
+// focusLog keeps libgphoto2's first debug line about the camera's focus info
+// that has a size in it. libgphoto2 logs it when it reads the camera's events.
+type focusLog struct {
+	id   C.int
+	line *C.char
+}
+
+func logFocus() focusLog {
+	line := (*C.char)(C.calloc(512, 1))
+	return focusLog{
+		id:   C.log_focus_line(line),
+		line: line,
+	}
+}
+
+func (l focusLog) text() string {
+	return C.GoString(l.line)
+}
+
+func (l focusLog) stop() {
+	if l.id >= C.GP_OK {
+		C.gp_log_remove_func(l.id)
+	}
+	C.free(unsafe.Pointer(l.line))
 }
 
 func (d *driver) connect() error {
@@ -231,6 +288,7 @@ func (d *driver) StopLiveView() error {
 		return err
 	}
 	d.live = false
+	d.zoom, d.part = 1, camera.WholeFrame
 	return nil
 }
 
@@ -317,6 +375,85 @@ func useRAW(read readFunc, write writeFunc) error {
 	return nil
 }
 
+// sensorSize finds the size of the whole frame in sensor pixels. Canon EOS
+// cameras report it with their focus info. libgphoto2 2.5.31 and older put it
+// in the setting focusinfo, and later ones only in the debug line that
+// logged() returns, once focusinfo was read.
+func sensorSize(read readFunc, logged func() string) (image.Point, error) {
+	info, _, err := read("focusinfo")
+	for _, text := range []string{info, logged()} {
+		var size image.Point
+		_, after, _ := strings.Cut(text, "size=")
+		if _, scanErr := fmt.Sscanf(after, "%dx%d", &size.X, &size.Y); scanErr == nil && size.X > 0 && size.Y > 0 {
+			return size, nil
+		}
+	}
+	if err != nil {
+		return image.Point{}, err
+	}
+	return image.Point{}, fmt.Errorf("no sensor size in focusinfo %.60q or in the log", info)
+}
+
+// MagnificationChoices has to know that a Canon EOS has 5x. libgphoto2 doesn't say.
+func (d *driver) MagnificationChoices() []float64 {
+	if d.sensorErr != nil {
+		return []float64{1}
+	}
+	return []float64{1, 5}
+}
+
+func (d *driver) SetMagnification(zoom, x, y float64) error {
+	if d.cam == nil {
+		return camera.ErrClosed
+	}
+	return d.magnify(d.setConfig, zoom, x, y)
+}
+
+func (d *driver) Magnification() (float64, camera.Part) {
+	return d.zoom, d.part
+}
+
+// magnify is SetMagnification() with the camera's settings behind write().
+func (d *driver) magnify(write writeFunc, zoom, x, y float64) error {
+	part, err := camera.MagnifiedPart([]float64{1, 5}, zoom, x, y)
+	if err != nil {
+		return err
+	}
+	if zoom != 1 && d.sensorErr != nil {
+		// Not %w: an old error, such as ErrDisconnected, would be taken for a new one.
+		return fmt.Errorf("can't magnify on this camera: %v", d.sensorErr)
+	}
+	if zoom == 1 {
+		// Sent at 1x too: a 5x that failed can still have reached the camera.
+		if d.sensorErr != nil || !d.live {
+			return nil
+		}
+		if err := write("eoszoom", "1"); err != nil {
+			return err
+		}
+		d.zoom, d.part = 1, part
+		return nil
+	}
+	if !d.live {
+		return camera.ErrLiveViewOff
+	}
+	// The camera magnifies at the position it has, so the position goes first.
+	// It is the top left corner, in sensor pixels.
+	left := part.X * float64(d.sensor.X)
+	top := part.Y * float64(d.sensor.Y)
+	if err := write("eoszoomposition", fmt.Sprintf("%.0f,%.0f", left, top)); err != nil {
+		return err
+	}
+	if d.zoom == zoom {
+		d.part = part // the picture has moved already
+	}
+	if err := write("eoszoom", strconv.FormatFloat(zoom, 'f', -1, 64)); err != nil {
+		return err
+	}
+	d.zoom, d.part = zoom, part
+	return nil
+}
+
 // config reads a setting under libgphoto2's name for it.
 func (d *driver) config(name string) (value string, choices []string, err error) {
 	doing := "read " + name
@@ -330,8 +467,8 @@ func (d *driver) config(name string) (value string, choices []string, err error)
 
 	// A toggle or a range would store a number in current.
 	var kind C.CameraWidgetType
-	if C.gp_widget_get_type(widget, &kind); kind != C.GP_WIDGET_RADIO {
-		return "", nil, fmt.Errorf("%s: not a list of choices", doing)
+	if C.gp_widget_get_type(widget, &kind); kind != C.GP_WIDGET_RADIO && kind != C.GP_WIDGET_TEXT {
+		return "", nil, fmt.Errorf("%s: not a text or a list of choices", doing)
 	}
 	var current *C.char
 	if err := gpError(doing, int(C.gp_widget_get_value(widget, unsafe.Pointer(&current)))); err != nil {
@@ -363,6 +500,7 @@ func (d *driver) Close() error {
 	stopErr := d.StopLiveView()
 	rc := C.gp_camera_unref(d.cam)
 	d.cam = nil
+	d.zoom, d.part = 1, camera.WholeFrame
 	return errors.Join(stopErr, gpError("close the camera", int(rc)))
 }
 

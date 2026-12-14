@@ -107,9 +107,12 @@ Measured on a T3i with firmware 1.0.2:
 
 | | |
 |---|---|
+| Sensor | 5184x3456 pixels. Live view at 1x shows all of it |
 | Live view | 1056x704 JPEG, 22 to 27 frames per second. The first frame takes about 1.4 s |
-| Magnified view | 1024x680 at 5x, one pixel per sensor pixel. Asking for 10x returns the same picture |
-| Magnified position | Top left corner of the area, in sensor pixels |
+| Magnified view | 1024x680 at 5x, a fifth of the frame each way. Asking for 10x returns the same picture |
+| Magnified position | Top left corner of the area, in sensor pixels. The picture starts within about 15 pixels of it |
+| Changing the view | No frames for about 0.5 s. The frame before that can still show the old view |
+| After live view was off | 1x again. The camera still has the last position |
 | Shutter | 30 s to 1/4000 in 1/3 stops, changed in under 50 ms during live view |
 | ISO | Full stops, 100 to 12800 |
 | Photo | About 25 MB, 1.7 to 1.9 s on MF including the transfer |
@@ -118,6 +121,8 @@ Measured on a T3i with firmware 1.0.2:
 These affect the design:
 
 - The browser enlarges the 5x frame to show 10x.
+- 5x opens at the position the camera has. So coinbench sends the position first and then
+  asks for 5x, every time.
 - coinbench steps the shutter through the list the camera reports, and doesn't
   calculate speeds. The list uses rounded names such as `10.3` and `0.3`.
 - With the lens on AF, a photo takes about twice as long and the camera may refocus.
@@ -164,6 +169,27 @@ ISO. The shutter's values go from slow to fast.
 
 With the mode dial off M the camera would choose some of them itself. So coinbench then
 refuses to read or change them, and says that the dial is not on M.
+
+### Magnified live view
+
+Live view shows the whole frame or a part of it. The driver says how far the camera can
+magnify. coinbench asks for a magnification, which can be a decimal such as 5.9, and for the
+place that should be in the middle, in fractions of the frame. Near an edge the part is moved to stay inside the frame.
+
+Live view shows the whole frame each time it comes on, so also after nobody was watching. It
+can only be magnified while it is on.
+
+The fractions keep each make's own way out of the rest of the code. Canon EOS cameras want
+the top left corner in sensor pixels, so the driver needs the size of the sensor. The camera
+reports it with its focus points when coinbench connects. libgphoto2 2.5.31 and older put it
+in the setting `focusinfo`. Later versions leave it out there and only write it to their
+debug log, so the driver also listens to that log while it connects and reads `focusinfo`.
+If neither has the size, as with a libgphoto2 built without debugging, coinbench can't
+magnify, and everything else works.
+
+libgphoto2 doesn't say how far a Canon EOS magnifies or what live view shows. So the driver
+assumes 1x and 5x, takes 5x to be a fifth of the frame each way, and keeps track of the view
+itself.
 
 ### Session
 
