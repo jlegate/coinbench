@@ -11,6 +11,42 @@ import (
 	"github.com/jlegate/coinbench/internal/camera"
 )
 
+// Without port drivers libgphoto2 finds no camera. Tests for the real one call useUSB().
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "coinbench-no-port-drivers")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	os.Setenv("IOLIBS", dir)
+	m.Run()
+}
+
+// useUSB gives this test the port drivers back, or skips it. It returns COINBENCH_CAMERA.
+func useUSB(t *testing.T) string {
+	t.Helper()
+	expect := os.Getenv("COINBENCH_CAMERA")
+	if expect == "" {
+		t.Skip("COINBENCH_CAMERA is not set")
+	}
+	t.Setenv("IOLIBS", "") // puts TestMain()'s value back afterwards
+	os.Unsetenv("IOLIBS")
+	return expect
+}
+
+// unopened returns a driver that was never opened, unless there are port drivers.
+func unopened(t *testing.T) *driver {
+	t.Helper()
+	if files, err := os.ReadDir(os.Getenv("IOLIBS")); err != nil || len(files) > 0 {
+		t.Fatalf("IOLIBS is %q, want an empty folder", os.Getenv("IOLIBS"))
+	}
+	d, err := newDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 var cameraErrors = []error{
 	camera.ErrClosed,
 	camera.ErrDisconnected,
@@ -107,13 +143,8 @@ func TestChoose(t *testing.T) {
 }
 
 func TestClose(t *testing.T) {
-	// Not connected, so nothing here touches USB.
-	d, err := newDriver()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = d.LiveViewFrame()
-	onlyError(t, err, nil)
+	d := unopened(t)
+	// Live view was never on, so this must not ask the camera.
 	if err := d.StopLiveView(); err != nil {
 		t.Errorf("StopLiveView: %v", err)
 	}
@@ -127,7 +158,7 @@ func TestClose(t *testing.T) {
 		}
 	}
 
-	_, err = d.LiveViewFrame()
+	_, err := d.LiveViewFrame()
 	onlyError(t, err, camera.ErrClosed)
 	onlyError(t, d.StopLiveView(), camera.ErrClosed)
 	_, err = d.Model()
@@ -137,10 +168,8 @@ func TestClose(t *testing.T) {
 // TestOpen needs a T3i on USB, or none. Set COINBENCH_CAMERA to what to expect:
 // open, none or busy. Busy means that Open() can't take it back from gvfs either.
 func TestOpen(t *testing.T) {
-	expect := os.Getenv("COINBENCH_CAMERA")
+	expect := useUSB(t)
 	switch expect {
-	case "":
-		t.Skip("COINBENCH_CAMERA is not set")
 	case "open", "none", "busy":
 	default:
 		t.Fatalf("COINBENCH_CAMERA is %q, want open, none or busy", expect)
