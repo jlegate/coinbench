@@ -3,7 +3,9 @@ package camera
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image/jpeg"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -65,6 +67,12 @@ func wantErrors(t *testing.T, f *Fake, want error) {
 	}
 	if err := f.StopLiveView(); !errors.Is(err, want) {
 		t.Errorf("StopLiveView: got %v, want %v", err, want)
+	}
+	if _, _, err := f.Setting(ISO); !errors.Is(err, want) {
+		t.Errorf("Setting: got %v, want %v", err, want)
+	}
+	if err := f.SetSetting(ISO, "100"); !errors.Is(err, want) {
+		t.Errorf("SetSetting: got %v, want %v", err, want)
 	}
 }
 
@@ -172,6 +180,8 @@ func TestFakeConcurrentUse(t *testing.T) {
 	loop(func() { f.LiveView() })
 	loop(func() { f.StopLiveView() })
 	loop(func() { f.Model() })
+	loop(func() { f.Setting(Shutter) })
+	loop(func() { f.SetSetting(Shutter, "1/60") })
 	for range 3 {
 		readFrame(t, f)
 	}
@@ -182,4 +192,63 @@ func TestFakeConcurrentUse(t *testing.T) {
 	f.LiveViewFrame() // gives them 40 ms
 	close(done)
 	wg.Wait()
+}
+
+func TestFakeSettings(t *testing.T) {
+	f := NewFake()
+	for _, tt := range []struct {
+		setting Setting
+		value   string
+		other   string
+	}{
+		{ISO, "100", "400"},
+		{Shutter, "1/13", "10.3"},
+		{Aperture, "8", "5.6"},
+	} {
+		value, choices, err := f.Setting(tt.setting)
+		if err != nil {
+			t.Fatalf("%s: %v", tt.setting, err)
+		}
+		if value != tt.value || !slices.Contains(choices, value) {
+			t.Errorf("%s: got %q and %q", tt.setting, value, choices)
+		}
+		// The caller owns the choices.
+		clear(choices)
+
+		for _, bad := range []string{"", "bulb", "Auto", "1/8000", "2.8", "150", " " + tt.other} {
+			err := f.SetSetting(tt.setting, bad)
+			if want := fmt.Sprintf("the camera does not offer that value: %s %q", tt.setting, bad); !errors.Is(err, ErrNotOffered) || err.Error() != want {
+				t.Errorf("%s to %q: got %v, want ErrNotOffered and %q", tt.setting, bad, err, want)
+			}
+		}
+		if value, _, _ := f.Setting(tt.setting); value != tt.value {
+			t.Errorf("%s is %q after refused values, want %q", tt.setting, value, tt.value)
+		}
+
+		if err := f.SetSetting(tt.setting, tt.other); err != nil {
+			t.Errorf("%s to %q: %v", tt.setting, tt.other, err)
+		}
+		value, choices, _ = f.Setting(tt.setting)
+		if value != tt.other || !slices.Contains(choices, tt.value) {
+			t.Errorf("%s after the change: got %q and %q", tt.setting, value, choices)
+		}
+	}
+	// The other two kept their values.
+	if value, _, _ := f.Setting(ISO); value != "400" {
+		t.Errorf("ISO is %q in the end, want 400", value)
+	}
+
+	value, choices, err := f.Setting("zoom")
+	if err == nil || errors.Is(err, ErrNotOffered) || value != "" || choices != nil {
+		t.Errorf("unknown setting: got %q, %q, %v", value, choices, err)
+	}
+	err = f.SetSetting("zoom", "5")
+	if err == nil || errors.Is(err, ErrNotOffered) {
+		t.Errorf("unknown setting: got %v", err)
+	}
+
+	// A new fake starts over.
+	if value, _, _ := NewFake().Setting(ISO); value != "100" {
+		t.Errorf("a new fake has ISO %q", value)
+	}
 }
