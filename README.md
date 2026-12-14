@@ -40,7 +40,8 @@ and other cameras may follow.
 Set the camera's mode dial to M and the lens to MF, and set "Auto power off" to "Off" in
 its menu. Plug it in over USB and switch it on. If you're copying photos off the card, let
 it finish before you start coinbench. While coinbench runs, it takes the camera for itself
-each time you plug it in. Stop coinbench to copy photos.
+each time you plug it in. It also sets the camera to RAW each time, and leaves it on RAW.
+Stop coinbench to copy photos.
 
 You need Linux and Go 1.27 or newer. On Ubuntu:
 
@@ -52,8 +53,8 @@ You need Linux and Go 1.27 or newer. On Ubuntu:
 
 Open the address it prints. The page shows live view, or says why it can't. `-port`
 changes the port from 8080, and `-fake` runs without a camera. Stop coinbench with Ctrl-C,
-which turns live view off. Don't kill it while live view is on: the camera can stop
-answering until you switch it off and take the battery out.
+which turns live view off. Don't kill it: the camera can stop answering until you switch
+it off and take the battery out.
 
 You can start coinbench before the camera is on. While there is no camera, the page says
 `No camera` and why, and coinbench keeps looking for it every few seconds. The same goes
