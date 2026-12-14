@@ -18,8 +18,27 @@ import (
 	"github.com/jlegate/coinbench/internal/camera"
 )
 
-// How long Chrome gets to answer a command.
-const chromeTimeout = 10 * time.Second
+const (
+	// How long Chrome gets to answer a command. On a slow disk, such as GitHub's
+	// can be, its first start takes more than 10 seconds.
+	answerTimeout = time.Minute
+
+	// How long Chrome gets to end.
+	endTimeout = 10 * time.Second
+)
+
+// clock runs before the page's script. From then on the page's time stands
+// still and its timer doesn't run. passTime() moves the time and runs the
+// update() that the page asked for.
+const clock = `{
+	let now = Date.now();
+	Date.now = () => now;
+	window.setTimeout = (run) => { window.nextUpdate = run; };
+	window.passTime = (ms) => {
+		now += ms;
+		return nextUpdate();
+	};
+}`
 
 // page is the coinbench page in a headless Chrome. The test sends Chrome
 // commands over one pipe and reads the answers from another. Each is a JSON
@@ -64,7 +83,7 @@ func startChrome(t *testing.T) *page {
 	ctx := t.Context()
 	if deadline, ok := t.Deadline(); ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadlineCause(ctx, deadline.Add(-chromeTimeout), errors.New("go test's timeout is near"))
+		ctx, cancel = context.WithDeadlineCause(ctx, deadline.Add(-endTimeout), errors.New("go test's timeout is near"))
 		t.Cleanup(cancel)
 	}
 
@@ -87,7 +106,7 @@ func startChrome(t *testing.T) *page {
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
-	cmd.WaitDelay = chromeTimeout
+	cmd.WaitDelay = endTimeout
 	if err := cmd.Start(); err != nil {
 		os.RemoveAll(dir)
 		t.Fatalf("Chrome didn't start: %v", cmp.Or(context.Cause(ctx), err))
@@ -135,6 +154,9 @@ func openPage(t *testing.T, ts *testServer) *page {
 	}
 	p.call("Target.attachToTarget", map[string]any{"targetId": tab.ID, "flatten": true}, &attached)
 	p.tab = attached.ID
+	// Without Page.enable Chrome doesn't run the script.
+	p.call("Page.enable", nil, nil)
+	p.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": clock}, nil)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/", ts.port)
 	var opened struct {
@@ -145,7 +167,7 @@ func openPage(t *testing.T, ts *testServer) *page {
 		t.Fatalf("Chrome can't open %s: %s", url, opened.Error)
 	}
 	waitFor(t, "the page to load", func() bool {
-		return p.js("document.readyState") == `"complete"`
+		return p.js(`document.readyState == "complete" && typeof nextUpdate == "function"`) == "true"
 	})
 	return p
 }
@@ -166,7 +188,7 @@ func (p *page) call(method string, params, result any) {
 	}
 	// A failed write shows as no answer.
 	p.commands.Write(append(command, 0))
-	p.answers.SetReadDeadline(time.Now().Add(chromeTimeout))
+	p.answers.SetReadDeadline(time.Now().Add(answerTimeout))
 	for {
 		message, err := p.reader.ReadBytes(0)
 		if err != nil {
@@ -197,8 +219,9 @@ func (p *page) call(method string, params, result any) {
 	}
 }
 
-// js runs JavaScript in the page and returns its value as JSON. Characters
-// beyond ASCII come as escapes, such as \u0192.
+// js runs JavaScript in the page and returns its value as JSON. For a promise
+// it waits and returns what the promise gives. Characters beyond ASCII come as
+// escapes, such as \u0192.
 func (p *page) js(script string) string {
 	p.t.Helper()
 	var answer struct {
@@ -209,7 +232,7 @@ func (p *page) js(script string) string {
 		// Set when the script threw. The result is what it threw then.
 		Exception json.RawMessage `json:"exceptionDetails"`
 	}
-	p.call("Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true}, &answer)
+	p.call("Runtime.evaluate", map[string]any{"expression": script, "returnByValue": true, "awaitPromise": true}, &answer)
 	if answer.Exception != nil {
 		p.t.Fatalf("%s\nthrew %s", script, cmp.Or(answer.Result.Description, string(answer.Result.Value)))
 	}
@@ -221,11 +244,15 @@ func (p *page) shows() string {
 	p.t.Helper()
 	return p.js(`({
 		camera: document.getElementById("camera").textContent,
-		live: document.getElementById("live").checkVisibility() && document.getElementById("live").naturalWidth > 0,
+		live: document.getElementById("live").checkVisibility() && (document.getElementById("live").naturalWidth > 0 || "no frame"),
+		paused: document.getElementById("paused").checkVisibility(),
 	})`)
 }
 
-const watching = `{"camera":"Fake camera","live":true}`
+const (
+	watching = `{"camera":"Fake camera","live":true,"paused":false}`
+	paused   = `{"camera":"Fake camera","live":false,"paused":true}`
+)
 
 func (p *page) waitShows(want string) {
 	p.t.Helper()
@@ -242,30 +269,32 @@ func (p *page) waitShows(want string) {
 	}
 }
 
-// holdStatus makes the page's status requests wait for letGo(), so a test
-// decides what happens between two of them.
-const holdStatus = `{
-	const realFetch = fetch;
-	const held = new Promise((resolve) => { window.letGo = resolve; });
-	window.fetch = async (...args) => {
-		await held;
-		return realFetch(...args);
-	};
-}`
+// wantShows fails unless the page shows want now.
+func (p *page) wantShows(when, want string) {
+	p.t.Helper()
+	if got := p.shows(); got != want {
+		p.t.Fatalf("%s the page shows %s, want %s", when, got, want)
+	}
+}
+
+func (p *page) passTime(d time.Duration) {
+	p.t.Helper()
+	p.js(fmt.Sprintf("passTime(%d)", d.Milliseconds()))
+}
 
 func TestPageAfterTheCameraWasAway(t *testing.T) {
 	t.Parallel()
 	first, second := camera.NewFake(), camera.NewFake()
 	ts := startServer(t, cameras(first, second))
+	ts.waitStatus(t, "", connected)
 	p := openPage(t, ts)
 	p.waitShows(watching)
 
-	p.js(holdStatus)
 	stream := strings.Trim(p.js("stream"), `"`)
 	first.Disconnect()
 	// Connected again, but the page's stream is gone.
 	ts.waitStatus(t, "?stream="+stream, connected)
-	p.js("letGo()")
+	p.passTime(time.Second)
 	waitFor(t, "the page to start live view again", second.LiveView)
 }
 
@@ -275,11 +304,135 @@ func TestPageAfterARestart(t *testing.T) {
 	p := openPage(t, ts)
 	p.waitShows(watching)
 
-	p.js(holdStatus)
 	ts.shutDown(t)
 	second := camera.NewFake()
 	restarted := startServerOn(t, ts.port, cameras(second))
 	restarted.waitStatus(t, "", connected)
-	p.js("letGo()")
+	p.passTime(time.Second)
 	waitFor(t, "the page to start live view again", second.LiveView)
+}
+
+const idleLimit = 10 * time.Minute
+
+// What a mouse, a keyboard and a touch screen send, as Chrome names it.
+var inputs = []struct {
+	name   string
+	method string
+	params string
+}{
+	{"mouse move", "Input.dispatchMouseEvent", `{"type": "mouseMoved", "x": 300, "y": 300}`},
+	{"mouse button", "Input.dispatchMouseEvent", `{"type": "mousePressed", "x": 300, "y": 300, "button": "left"}`},
+	{"mouse wheel", "Input.dispatchMouseEvent", `{"type": "mouseWheel", "x": 300, "y": 300, "deltaX": 0, "deltaY": 20}`},
+	{"key", "Input.dispatchKeyEvent", `{"type": "keyDown", "key": "a"}`},
+	{"touch", "Input.dispatchTouchEvent", `{"type": "touchStart", "touchPoints": [{"x": 300, "y": 300}]}`},
+}
+
+// input gives the page real input and waits until the page has seen it.
+// Chrome holds a wheel event back until it draws the next frame.
+func (p *page) input(method, params string) {
+	p.t.Helper()
+	p.call(method, json.RawMessage(params), nil)
+	p.js("new Promise((seen) => requestAnimationFrame(() => requestAnimationFrame(seen)))")
+}
+
+// watchingPage opens the page on a fake camera and waits for live view.
+func watchingPage(t *testing.T) (*page, *camera.Fake) {
+	t.Helper()
+	fake := camera.NewFake()
+	p := openPage(t, startConnected(t, fake))
+	p.waitShows(watching)
+	return p, fake
+}
+
+// wantPaused also waits until the page's stream is closed.
+func (p *page) wantPaused(fake *camera.Fake, when string) {
+	p.t.Helper()
+	p.wantShows(when, paused)
+	waitFor(p.t, "the paused page to close its stream", func() bool {
+		return !fake.LiveView()
+	})
+}
+
+func TestPagePauses(t *testing.T) {
+	t.Parallel()
+	p, fake := watchingPage(t)
+	p.passTime(idleLimit - time.Millisecond)
+	p.wantShows("1 ms before the limit", watching)
+	p.passTime(time.Millisecond)
+	p.wantPaused(fake, "at the limit")
+}
+
+func TestInputStartsTheTimeOver(t *testing.T) {
+	t.Parallel()
+	p, fake := watchingPage(t)
+	p.passTime(idleLimit - time.Millisecond)
+	for _, input := range inputs {
+		p.input(input.method, input.params)
+		p.passTime(idleLimit - time.Millisecond)
+		p.wantShows("1 ms before the limit after "+input.name, watching)
+	}
+	p.passTime(time.Millisecond)
+	p.wantPaused(fake, "at the limit after the last input")
+}
+
+func TestStartButton(t *testing.T) {
+	t.Parallel()
+	p, fake := watchingPage(t)
+	p.passTime(idleLimit)
+	p.wantPaused(fake, "at the limit")
+
+	for _, input := range inputs {
+		p.input(input.method, input.params)
+		p.passTime(time.Second)
+		p.wantShows("after "+input.name, paused)
+	}
+
+	// Long after the last input, and without any: that is how a screen
+	// reader presses a button.
+	p.passTime(idleLimit)
+	p.js(`document.getElementById("start").click()`)
+	p.passTime(time.Second)
+	p.waitShows(watching)
+	p.passTime(idleLimit - time.Second - time.Millisecond)
+	p.wantShows("1 ms before the limit after the button", watching)
+	p.passTime(time.Millisecond)
+	p.wantPaused(fake, "at the limit after the button")
+}
+
+func TestPausedPageWhenTheCameraComesBack(t *testing.T) {
+	t.Parallel()
+	first, second := camera.NewFake(), camera.NewFake()
+	// open() waits until the test plugs a camera in.
+	plugIn := make(chan camera.Camera, 1)
+	plugIn <- first
+	ts := startServer(t, func() (camera.Camera, error) {
+		if cam, ok := <-plugIn; ok {
+			return cam, nil
+		}
+		return openFails()
+	})
+	// Close() waits for open().
+	t.Cleanup(func() { close(plugIn) })
+	ts.waitStatus(t, "", connected)
+	p := openPage(t, ts)
+	p.waitShows(watching)
+
+	const noCamera = "No camera: camera disconnected. Still looking for it."
+	first.Disconnect()
+	ts.waitStatus(t, "", `{"camera":{"connected":false,"error":"camera disconnected"}}`)
+	p.passTime(idleLimit - time.Millisecond)
+	p.wantShows("without a camera", `{"camera":"`+noCamera+`","live":false,"paused":false}`)
+	p.passTime(time.Millisecond)
+	p.wantShows("at the limit without a camera", `{"camera":"`+noCamera+`","live":false,"paused":true}`)
+
+	plugIn <- second
+	ts.waitStatus(t, "", connected)
+	p.passTime(time.Second)
+	p.passTime(time.Second)
+	p.wantShows("with the camera back", paused)
+
+	p.js(`document.getElementById("start").click()`)
+	p.passTime(time.Second)
+	p.waitShows(watching)
+	waitFor(t, "live view on the second camera", second.LiveView)
 }
