@@ -414,6 +414,9 @@ still work.
   keep in the repo.
 - The driver needs the real camera, so its PRs carry manual steps.
 - `-fake` runs the whole thing without a camera, for working on the page.
+- The page is tested in headless Chrome, which `go test` starts and ends. That Chrome keeps
+  its files in a temporary folder, apart from the Chrome you use. Without
+  `google-chrome-stable` those tests are skipped.
 
 ## Build order
 
