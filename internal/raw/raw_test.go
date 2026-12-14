@@ -157,6 +157,7 @@ func TestDecodeErrors(t *testing.T) {
 		{"no color filter", dngWith(t, 262, 0x4c, 0x88), "Bayer"}, // LinearRaw
 		{"6 by 6 filter", dngWith(t, 33421, 6, 0, 6, 0), "Bayer"},
 		{"four colors", dngWith(t, 33422, 0, 1, 3, 2), "Bayer"},
+		{"white at the black level", dngWith(t, 50717, 0, 8), "white level"}, // 2048
 		{"black level pattern", blackPattern(t), "black levels in a pattern"},
 	}
 	for _, tt := range tests {
