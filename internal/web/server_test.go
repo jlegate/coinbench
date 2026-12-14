@@ -111,10 +111,16 @@ func startServerOn(t *testing.T, port int, open func() (camera.Camera, error)) *
 	return ts
 }
 
-// do sends a request. The Host header is taken from headers too.
+// do sends a request without a body.
 func (ts *testServer) do(t *testing.T, method, path string, headers map[string]string) (*http.Response, string) {
 	t.Helper()
-	req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", ts.port, path), nil)
+	return ts.send(t, method, path, "", headers)
+}
+
+// send sends a request. The Host header is taken from headers too.
+func (ts *testServer) send(t *testing.T, method, path, body string, headers map[string]string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", ts.port, path), strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +135,11 @@ func (ts *testServer) do(t *testing.T, method, path string, headers map[string]s
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	got, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return resp, string(body)
+	return resp, string(got)
 }
 
 // waitStatus waits until the status, asked with query, is want.
@@ -198,6 +204,9 @@ func TestLocalOnly(t *testing.T) {
 				t.Errorf("%s with %v: got %d, want 403", path, headers, resp.StatusCode)
 			}
 		}
+		if resp, _ := ts.do(t, "PUT", "/api/settings", headers); resp.StatusCode != http.StatusForbidden {
+			t.Errorf("a change with %v: got %d, want 403", headers, resp.StatusCode)
+		}
 	}
 }
 
@@ -243,6 +252,8 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/api/nope", http.StatusNotFound, ""},
 		{"GET", "/static/index.html", http.StatusNotFound, ""},
 		{"POST", "/api/status", http.StatusMethodNotAllowed, ""},
+		{"POST", "/api/settings", http.StatusMethodNotAllowed, ""},
+		{"DELETE", "/api/settings", http.StatusMethodNotAllowed, ""},
 	} {
 		resp, body := ts.do(t, tt.method, tt.path, nil)
 		if resp.StatusCode != tt.want {
@@ -316,6 +327,20 @@ func TestShutdown(t *testing.T) {
 		conn.Close()
 		t.Error("the port still answers after shutdown")
 	}
+}
+
+func TestShutdownWithAnUnusedConnection(t *testing.T) {
+	ts := startServer(t, openFails)
+	// A browser opens connections like this one, to have them ready.
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", ts.port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// The server has accepted it once it has answered a later request.
+	ts.do(t, "GET", "/api/status", nil)
+
+	ts.shutDown(t)
 }
 
 func TestStopBeforeStart(t *testing.T) {
