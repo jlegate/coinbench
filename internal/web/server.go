@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/jlegate/coinbench/internal/session"
 )
 
 const shutdownTimeout = 5 * time.Second
@@ -21,10 +23,12 @@ const shutdownTimeout = 5 * time.Second
 //go:embed static
 var static embed.FS
 
-type Server struct{}
+type Server struct {
+	session *session.Session
+}
 
-func New() *Server {
-	return &Server{}
+func New(s *session.Session) *Server {
+	return &Server{session: s}
 }
 
 // Listen opens the port on 127.0.0.1. Port 0 picks a free one.
@@ -40,7 +44,11 @@ func Listen(port int) (net.Listener, error) {
 // returns nil. It closes ln.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	port := ln.Addr().(*net.TCPAddr).Port
-	srv := &http.Server{Handler: localOnly(port, s.routes())}
+	srv := &http.Server{
+		Handler: localOnly(port, s.routes()),
+		// Ends live view streams on shutdown. They never end by themselves.
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
 	served := make(chan error, 1)
 	go func() {
 		served <- srv.Serve(ln)
@@ -68,6 +76,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(files))
 	mux.HandleFunc("GET /api/status", s.status)
+	mux.HandleFunc("GET /live.mjpg", s.live)
 	return mux
 }
 
@@ -106,15 +115,15 @@ func allowedSite(r *http.Request) bool {
 }
 
 type statusResponse struct {
-	Camera cameraStatus `json:"camera"`
-}
-
-type cameraStatus struct {
-	Connected bool `json:"connected"`
+	Camera session.Status `json:"camera"`
 }
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, statusResponse{})
+	writeJSON(w, http.StatusOK, statusResponse{Camera: s.session.Status()})
+}
+
+func writeError(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": err.Error()})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

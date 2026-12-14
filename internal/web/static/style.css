@@ -6,3 +6,7 @@ body {
 h1 {
   font-size: 1.25rem;
 }
+
+#live {
+  max-width: 100%;
+}
