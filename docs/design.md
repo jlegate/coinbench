@@ -128,6 +128,9 @@ These affect the design:
   battery came out. So Ctrl-C always turns live view off and closes the camera first.
 - coinbench downloads photos from the camera's memory. The camera doesn't write them
   to its card.
+- While the camera is plugged in over USB, its screen is off and its main dial is locked.
+  So the exposure can only be changed from the computer.
+- A lens without contacts has no aperture to choose from.
 
 ### Connecting
 
@@ -145,8 +148,22 @@ If gvfs refuses, or if some other program has the camera, the page says so.
 Once coinbench has the camera, gvfs can't take it back. coinbench repeats these steps
 each time it reconnects.
 
+Each time it connects, coinbench also sets the camera to RAW, and leaves it on RAW. If the
+camera can't be set to RAW, the page says so and coinbench keeps trying. For now
+coinbench only works with Canon EOS cameras. On other makes libgphoto2 has other names for
+the image format or for the mode dial.
+
 With more than one camera on USB, the page names them. coinbench connects once only one
 is left.
+
+### Exposure settings
+
+coinbench reads the ISO, the shutter and the aperture from the camera, each with the values
+that the camera offers. It leaves out what it can't work with, such as bulb and automatic
+ISO. The shutter's values go from slow to fast.
+
+With the mode dial off M the camera would choose some of them itself. So coinbench then
+refuses to read or change them, and says that the dial is not on M.
 
 ### Session
 

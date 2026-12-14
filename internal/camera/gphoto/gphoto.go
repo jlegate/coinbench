@@ -6,6 +6,7 @@ package gphoto
 /*
 #cgo pkg-config: libgphoto2
 #include <malloc.h>
+#include <stdlib.h>
 #include <gphoto2/gphoto2.h>
 
 // Each look for a camera needs about 7 MB, and malloc() would keep that much
@@ -62,6 +63,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -78,8 +80,8 @@ type driver struct {
 	live bool
 }
 
-// Open connects to the camera on USB. There has to be exactly one. If gvfs has
-// mounted it, Open() unmounts it first.
+// Open connects to the camera on USB and sets it to RAW. There has to be
+// exactly one. If gvfs has mounted it, Open() unmounts it first.
 func Open() (camera.Camera, error) {
 	return openFreed(openOnce, func(port string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), gioTimeout)
@@ -112,6 +114,10 @@ func openOnce() (camera.Camera, string, error) {
 		return nil, "", err
 	}
 	if err := d.connect(); err != nil {
+		_ = d.Close()
+		return nil, d.port, err
+	}
+	if err := useRAW(d.config, d.setConfig); err != nil {
 		_ = d.Close()
 		return nil, d.port, err
 	}
@@ -226,6 +232,127 @@ func (d *driver) StopLiveView() error {
 	}
 	d.live = false
 	return nil
+}
+
+// What libgphoto2 calls the settings.
+var configNames = map[camera.Setting]string{
+	camera.ISO:      "iso",
+	camera.Shutter:  "shutterspeed",
+	camera.Aperture: "aperture",
+}
+
+// Choices that coinbench can't use. Bulb has no time, automatic ISO would
+// change between photos, and a lens without contacts has no other aperture
+// than "implicit auto". libgphoto2 2.5.33 calls automatic ISO "Auto ISO" on
+// some cameras.
+var unusable = []string{"bulb", "Auto", "Auto ISO", "implicit auto"}
+
+// The camera, as far as the settings need it. Both take libgphoto2's name.
+type (
+	readFunc  func(name string) (value string, choices []string, err error)
+	writeFunc func(name, value string) error
+)
+
+func (d *driver) Setting(s camera.Setting) (string, []string, error) {
+	if d.cam == nil {
+		return "", nil, camera.ErrClosed
+	}
+	return setting(d.config, s)
+}
+
+func (d *driver) SetSetting(s camera.Setting, value string) error {
+	if d.cam == nil {
+		return camera.ErrClosed
+	}
+	return setSetting(d.config, d.setConfig, s, value)
+}
+
+func setting(read readFunc, s camera.Setting) (string, []string, error) {
+	name, ok := configNames[s]
+	if !ok {
+		return "", nil, fmt.Errorf("unknown setting %q", s)
+	}
+	mode, _, err := read("autoexposuremode")
+	if err != nil {
+		return "", nil, err
+	}
+	if mode != "Manual" {
+		return "", nil, camera.ErrNotManual
+	}
+	value, choices, err := read(name)
+	if err != nil {
+		return "", nil, err
+	}
+	choices = slices.DeleteFunc(choices, func(choice string) bool {
+		return slices.Contains(unusable, choice)
+	})
+	return value, choices, nil
+}
+
+func setSetting(read readFunc, write writeFunc, s camera.Setting, value string) error {
+	_, choices, err := setting(read, s)
+	if err != nil {
+		return err
+	}
+	// libgphoto2 sends any value it has a name for, also one that this camera
+	// or lens doesn't offer.
+	if !slices.Contains(choices, value) {
+		return fmt.Errorf("%w: %s %q", camera.ErrNotOffered, s, value)
+	}
+	return write(configNames[s], value)
+}
+
+// useRAW sets the image format to RAW, the only one coinbench works with.
+func useRAW(read readFunc, write writeFunc) error {
+	format, _, err := read("imageformat")
+	if err != nil {
+		return fmt.Errorf("could not set the camera to RAW: %w", err)
+	}
+	if format == "RAW" {
+		return nil
+	}
+	if err := write("imageformat", "RAW"); err != nil {
+		return fmt.Errorf("could not set the camera to RAW: %w", err)
+	}
+	return nil
+}
+
+// config reads a setting under libgphoto2's name for it.
+func (d *driver) config(name string) (value string, choices []string, err error) {
+	doing := "read " + name
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	var widget *C.CameraWidget
+	if err := gpError(doing, int(C.gp_camera_get_single_config(d.cam, cname, &widget, nil))); err != nil {
+		return "", nil, err
+	}
+	defer C.gp_widget_free(widget)
+
+	// A toggle or a range would store a number in current.
+	var kind C.CameraWidgetType
+	if C.gp_widget_get_type(widget, &kind); kind != C.GP_WIDGET_RADIO {
+		return "", nil, fmt.Errorf("%s: not a list of choices", doing)
+	}
+	var current *C.char
+	if err := gpError(doing, int(C.gp_widget_get_value(widget, unsafe.Pointer(&current)))); err != nil {
+		return "", nil, err
+	}
+	for i := range int(C.gp_widget_count_choices(widget)) {
+		var choice *C.char
+		if err := gpError(doing, int(C.gp_widget_get_choice(widget, C.int(i), &choice))); err != nil {
+			return "", nil, err
+		}
+		choices = append(choices, C.GoString(choice))
+	}
+	return C.GoString(current), choices, nil
+}
+
+func (d *driver) setConfig(name, value string) error {
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	cvalue := C.CString(value)
+	defer C.free(unsafe.Pointer(cvalue))
+	return gpError("set "+name, int(C.set_config(d.cam, cname, unsafe.Pointer(cvalue))))
 }
 
 func (d *driver) Close() error {

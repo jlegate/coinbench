@@ -2,10 +2,13 @@ package camera
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,6 +24,15 @@ const (
 
 var _ Camera = (*Fake)(nil)
 
+// What the T3i offers with an f/4 lens.
+var fakeChoices = map[Setting][]string{
+	ISO: strings.Fields("100 200 400 800 1600 3200 6400 12800"),
+	Shutter: strings.Fields("30 25 20 15 13 10.3 8 6.3 5 4 3.2 2.5 2 1.6 1.3 1 0.8 0.6 0.5 0.4 0.3 " +
+		"1/4 1/5 1/6 1/8 1/10 1/13 1/15 1/20 1/25 1/30 1/40 1/50 1/60 1/80 1/100 1/125 1/160 1/200 " +
+		"1/250 1/320 1/400 1/500 1/640 1/800 1/1000 1/1250 1/1600 1/2000 1/2500 1/3200 1/4000"),
+	Aperture: strings.Fields("4 4.5 5 5.6 6.3 7.1 8 9 10 11 13 14 16 18 20 22"),
+}
+
 // Fake is a camera that serves generated frames and fails on demand.
 // Unlike other cameras it is safe for concurrent use.
 type Fake struct {
@@ -30,10 +42,17 @@ type Fake struct {
 	closed       bool
 	liveView     bool
 	frames       int
+	settings     map[Setting]string
 }
 
 func NewFake() *Fake {
-	return &Fake{}
+	return &Fake{
+		settings: map[Setting]string{
+			ISO:      "100",
+			Shutter:  "1/13",
+			Aperture: "8",
+		},
+	}
 }
 
 // Fail makes every call but Close() return err, until Fail(nil).
@@ -88,6 +107,36 @@ func (f *Fake) StopLiveView() error {
 		return err
 	}
 	f.liveView = false
+	return nil
+}
+
+func (f *Fake) Setting(s Setting) (string, []string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.check(); err != nil {
+		return "", nil, err
+	}
+	choices, ok := fakeChoices[s]
+	if !ok {
+		return "", nil, fmt.Errorf("unknown setting %q", s)
+	}
+	return f.settings[s], slices.Clone(choices), nil
+}
+
+func (f *Fake) SetSetting(s Setting, value string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.check(); err != nil {
+		return err
+	}
+	choices, ok := fakeChoices[s]
+	if !ok {
+		return fmt.Errorf("unknown setting %q", s)
+	}
+	if !slices.Contains(choices, value) {
+		return fmt.Errorf("%w: %s %q", ErrNotOffered, s, value)
+	}
+	f.settings[s] = value
 	return nil
 }
 

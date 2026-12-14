@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"image/jpeg"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +64,8 @@ var cameraErrors = []error{
 	camera.ErrDisconnected,
 	camera.ErrNoCamera,
 	camera.ErrBusy,
+	camera.ErrNotManual,
+	camera.ErrNotOffered,
 }
 
 // onlyError checks that err is want and none of the other camera errors. A nil
@@ -177,6 +181,9 @@ func wantClosed(t *testing.T, d *driver) {
 	onlyError(t, d.StopLiveView(), camera.ErrClosed)
 	_, err = d.Model()
 	onlyError(t, err, camera.ErrClosed)
+	_, _, err = d.Setting(camera.ISO)
+	onlyError(t, err, camera.ErrClosed)
+	onlyError(t, d.SetSetting(camera.ISO, "100"), camera.ErrClosed)
 }
 
 // There is no camera, so every call that asks it fails.
@@ -216,6 +223,369 @@ func TestCheckJPEG(t *testing.T) {
 		if frame != nil {
 			t.Errorf("% x: got a frame and an error", bad)
 		}
+	}
+}
+
+// What the T3i answered on 2026-12-13, with the 17-40mm f/4 lens.
+// Of the formats and the modes it has only some.
+var t3iLists = map[string][]string{
+	"iso": strings.Fields("Auto 100 200 400 800 1600 3200 6400 12800"),
+	"shutterspeed": strings.Fields("bulb 30 25 20 15 13 10.3 8 6.3 5 4 3.2 2.5 2 1.6 1.3 1 0.8 0.6 0.5 0.4 0.3 " +
+		"1/4 1/5 1/6 1/8 1/10 1/13 1/15 1/20 1/25 1/30 1/40 1/50 1/60 1/80 1/100 1/125 1/160 1/200 " +
+		"1/250 1/320 1/400 1/500 1/640 1/800 1/1000 1/1250 1/1600 1/2000 1/2500 1/3200 1/4000"),
+	"aperture":         strings.Fields("4 4.5 5 5.6 6.3 7.1 8 9 10 11 13 14 16 18 20 22"),
+	"imageformat":      {"Large Fine JPEG", "RAW + Large Fine JPEG", "RAW"},
+	"autoexposuremode": {"P", "TV", "AV", "Manual", "Bulb", "Green"},
+}
+
+// testCamera stands in for the camera's settings. It starts as the T3i was.
+type testCamera struct {
+	values   map[string]string
+	choices  map[string][]string
+	failRead string // the name whose read fails
+	writeErr error
+	writes   []string
+}
+
+func newTestCamera() *testCamera {
+	return &testCamera{
+		values: map[string]string{
+			"iso":              "100",
+			"shutterspeed":     "1/13",
+			"aperture":         "8",
+			"imageformat":      "RAW",
+			"autoexposuremode": "Manual",
+		},
+		choices: maps.Clone(t3iLists),
+	}
+}
+
+// withoutContacts is the T3i with a lens that tells it nothing.
+func withoutContacts() *testCamera {
+	c := newTestCamera()
+	c.values["aperture"] = "implicit auto"
+	c.choices["aperture"] = []string{"implicit auto"}
+	return c
+}
+
+var errTestRead = errors.New("read failed")
+
+func (c *testCamera) read(name string) (string, []string, error) {
+	choices, ok := c.choices[name]
+	if !ok || name == c.failRead {
+		return "", nil, errTestRead
+	}
+	return c.values[name], slices.Clone(choices), nil
+}
+
+func (c *testCamera) write(name, value string) error {
+	c.writes = append(c.writes, name+"="+value)
+	if c.writeErr != nil {
+		return c.writeErr
+	}
+	c.values[name] = value
+	return nil
+}
+
+func TestSetting(t *testing.T) {
+	for _, tt := range []struct {
+		setting camera.Setting
+		value   string
+		choices []string
+	}{
+		{camera.ISO, "100", t3iLists["iso"][1:]},
+		{camera.Shutter, "1/13", t3iLists["shutterspeed"][1:]},
+		{camera.Aperture, "8", t3iLists["aperture"]},
+	} {
+		value, choices, err := setting(newTestCamera().read, tt.setting)
+		if err != nil || value != tt.value || !slices.Equal(choices, tt.choices) {
+			t.Errorf("%s: got %q, %q, %v, want %q, %q", tt.setting, value, choices, err, tt.value, tt.choices)
+		}
+		value, choices, err = camera.NewFake().Setting(tt.setting)
+		if err != nil || value != tt.value || !slices.Equal(choices, tt.choices) {
+			t.Errorf("%s of the fake camera: got %q, %q, %v, want %q, %q", tt.setting, value, choices, err, tt.value, tt.choices)
+		}
+	}
+
+	t.Run("on bulb", func(t *testing.T) {
+		c := newTestCamera()
+		c.values["shutterspeed"] = "bulb"
+		value, choices, err := setting(c.read, camera.Shutter)
+		if err != nil || value != "bulb" || !slices.Equal(choices, t3iLists["shutterspeed"][1:]) {
+			t.Errorf("got %q, %q, %v", value, choices, err)
+		}
+	})
+	t.Run("newer name for automatic ISO", func(t *testing.T) {
+		c := newTestCamera()
+		c.choices["iso"] = []string{"Auto ISO", "100", "200"}
+		_, choices, err := setting(c.read, camera.ISO)
+		if err != nil || !slices.Equal(choices, []string{"100", "200"}) {
+			t.Errorf("got %q, %v", choices, err)
+		}
+	})
+	t.Run("lens without contacts", func(t *testing.T) {
+		value, choices, err := setting(withoutContacts().read, camera.Aperture)
+		if err != nil || value != "implicit auto" || len(choices) != 0 {
+			t.Errorf("got %q, %q, %v, want no choices", value, choices, err)
+		}
+	})
+	for _, mode := range []string{"AV", "Bulb", "Green", ""} {
+		t.Run("dial on "+mode, func(t *testing.T) {
+			c := newTestCamera()
+			c.values["autoexposuremode"] = mode
+			value, choices, err := setting(c.read, camera.Shutter)
+			onlyError(t, err, camera.ErrNotManual)
+			if err.Error() != "the mode dial is not on M" {
+				t.Errorf("got %q", err)
+			}
+			if value != "" || choices != nil {
+				t.Errorf("got %q, %q and an error", value, choices)
+			}
+		})
+	}
+	for _, name := range []string{"autoexposuremode", "aperture"} {
+		t.Run("no "+name, func(t *testing.T) {
+			c := newTestCamera()
+			c.failRead = name
+			value, choices, err := setting(c.read, camera.Aperture)
+			onlyError(t, err, nil)
+			if !errors.Is(err, errTestRead) || value != "" || choices != nil {
+				t.Errorf("got %q, %q, %v", value, choices, err)
+			}
+		})
+	}
+	t.Run("unknown setting", func(t *testing.T) {
+		_, _, err := setting(newTestCamera().read, "zoom")
+		onlyError(t, err, nil)
+		if err.Error() != `unknown setting "zoom"` {
+			t.Errorf("got %q", err)
+		}
+	})
+}
+
+func TestSetSetting(t *testing.T) {
+	for _, tt := range []struct {
+		setting camera.Setting
+		value   string
+		write   string
+	}{
+		{camera.ISO, "12800", "iso=12800"},
+		{camera.Shutter, "1/60", "shutterspeed=1/60"},
+		{camera.Shutter, "0.5", "shutterspeed=0.5"},
+		{camera.Shutter, "10.3", "shutterspeed=10.3"},
+		{camera.Shutter, "2", "shutterspeed=2"},
+		{camera.Shutter, "1/4000", "shutterspeed=1/4000"},
+		{camera.Aperture, "4", "aperture=4"},
+	} {
+		c := newTestCamera()
+		if err := setSetting(c.read, c.write, tt.setting, tt.value); err != nil {
+			t.Errorf("%s to %q: %v", tt.setting, tt.value, err)
+		}
+		if !slices.Equal(c.writes, []string{tt.write}) {
+			t.Errorf("%s to %q: wrote %q, want %q", tt.setting, tt.value, c.writes, tt.write)
+		}
+	}
+
+	for _, tt := range []struct {
+		setting camera.Setting
+		value   string
+	}{
+		{camera.Shutter, "bulb"},
+		{camera.Shutter, "1/8000"}, // libgphoto2 has a name for it, the T3i stops at 1/4000
+		{camera.Shutter, ""},
+		{camera.ISO, "Auto"},
+		{camera.Aperture, "2.8"}, // wider than the lens
+	} {
+		c := newTestCamera()
+		err := setSetting(c.read, c.write, tt.setting, tt.value)
+		onlyError(t, err, camera.ErrNotOffered)
+		if want := fmt.Sprintf("the camera does not offer that value: %s %q", tt.setting, tt.value); err.Error() != want || c.writes != nil {
+			t.Errorf("got %q, wrote %q, want %q and no write", err, c.writes, want)
+		}
+	}
+	t.Run("lens without contacts", func(t *testing.T) {
+		c := withoutContacts()
+		onlyError(t, setSetting(c.read, c.write, camera.Aperture, "implicit auto"), camera.ErrNotOffered)
+		if c.writes != nil {
+			t.Errorf("wrote %q", c.writes)
+		}
+	})
+
+	t.Run("dial on TV", func(t *testing.T) {
+		c := newTestCamera()
+		c.values["autoexposuremode"] = "TV"
+		onlyError(t, setSetting(c.read, c.write, camera.Aperture, "4"), camera.ErrNotManual)
+		if c.writes != nil {
+			t.Errorf("wrote %q", c.writes)
+		}
+	})
+	t.Run("the camera refuses", func(t *testing.T) {
+		c := newTestCamera()
+		c.writeErr = gpError("set iso", -1)
+		err := setSetting(c.read, c.write, camera.ISO, "200")
+		onlyError(t, err, nil)
+		if !errors.Is(err, c.writeErr) {
+			t.Errorf("got %v", err)
+		}
+	})
+}
+
+func TestUseRAW(t *testing.T) {
+	c := newTestCamera()
+	if err := useRAW(c.read, c.write); err != nil || c.writes != nil {
+		t.Errorf("already RAW: %v, wrote %q", err, c.writes)
+	}
+
+	c.values["imageformat"] = "RAW + Large Fine JPEG"
+	if err := useRAW(c.read, c.write); err != nil || !slices.Equal(c.writes, []string{"imageformat=RAW"}) {
+		t.Errorf("RAW and JPEG: %v, wrote %q", err, c.writes)
+	}
+
+	t.Run("the camera refuses", func(t *testing.T) {
+		c := newTestCamera()
+		c.values["imageformat"] = "Large Fine JPEG"
+		c.writeErr = gpError("set imageformat", -52)
+		err := useRAW(c.read, c.write)
+		onlyError(t, err, camera.ErrDisconnected)
+		want := "could not set the camera to RAW: " + c.writeErr.Error()
+		if err.Error() != want {
+			t.Errorf("got %q, want %q", err, want)
+		}
+	})
+	t.Run("no such setting", func(t *testing.T) {
+		c := newTestCamera()
+		c.failRead = "imageformat"
+		err := useRAW(c.read, c.write)
+		onlyError(t, err, nil)
+		if err.Error() != "could not set the camera to RAW: read failed" || c.writes != nil {
+			t.Errorf("got %q, wrote %q", err, c.writes)
+		}
+	})
+}
+
+// There is no camera, so every call that asks it fails.
+func TestSettingWithoutCamera(t *testing.T) {
+	d := unopened(t)
+	defer d.Close()
+	wantStart := func(err error, start string) {
+		t.Helper()
+		onlyError(t, err, nil)
+		if !strings.HasPrefix(err.Error(), start) {
+			t.Errorf("got %q, want it to start with %q", err, start)
+		}
+	}
+
+	value, choices, err := d.Setting(camera.ISO)
+	wantStart(err, "read autoexposuremode: ")
+	if value != "" || choices != nil {
+		t.Errorf("got %q, %q and an error", value, choices)
+	}
+	wantStart(d.SetSetting(camera.ISO, "200"), "read autoexposuremode: ")
+	wantStart(d.setConfig("iso", "200"), "set iso: ")
+}
+
+// TestSettings needs a T3i on USB with the mode dial on M, and
+// COINBENCH_CAMERA=open. It changes the settings and puts them back.
+func TestSettings(t *testing.T) {
+	if useUSB(t) != "open" {
+		t.Skip("COINBENCH_CAMERA is not open")
+	}
+	cam, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := map[camera.Setting]string{}
+	t.Cleanup(func() {
+		for s, value := range old {
+			if err := cam.SetSetting(s, value); err != nil {
+				t.Errorf("put %s back to %s: %v", s, value, err)
+			}
+		}
+		cam.Close()
+	})
+	// Only a new connection asks the camera. An open one repeats what it sent.
+	reconnect := func() {
+		t.Helper()
+		if err := cam.Close(); err != nil {
+			t.Fatal(err)
+		}
+		again, err := Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cam = again
+	}
+
+	// The next Open() has to undo this. The name of a JPEG format depends on
+	// the version of libgphoto2, so take the camera's first one.
+	_, formats, err := cam.(*driver).config("imageformat")
+	if err != nil || len(formats) == 0 || formats[0] == "RAW" {
+		t.Fatalf("the image formats are %q, %v, want a JPEG one first", formats, err)
+	}
+	if err := cam.(*driver).setConfig("imageformat", formats[0]); err != nil {
+		t.Fatal(err)
+	}
+	reconnect()
+
+	next := map[camera.Setting]string{}
+	for _, s := range []camera.Setting{camera.ISO, camera.Shutter, camera.Aperture} {
+		value, choices, err := cam.Setting(s)
+		if err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+		t.Logf("%s is %s of %q", s, value, choices)
+		// The aperture's choices depend on the lens.
+		if name := configNames[s]; s != camera.Aperture {
+			if _, all, err := cam.(*driver).config(name); err != nil || !slices.Equal(all, t3iLists[name]) {
+				t.Errorf("%s has the choices %q, %v, want %q", name, all, err, t3iLists[name])
+			}
+		}
+		i := slices.Index(choices, value)
+		if i < 0 {
+			t.Fatalf("%s is %q, which is not one of the choices", s, value)
+		}
+		old[s] = value
+		next[s] = choices[(i+1)%len(choices)]
+		start := time.Now()
+		if err := cam.SetSetting(s, next[s]); err != nil {
+			t.Fatalf("%s to %s: %v", s, next[s], err)
+		}
+		t.Logf("%s set to %s in %v", s, next[s], time.Since(start).Round(time.Millisecond))
+	}
+
+	// Not with Open(), which would set RAW again and then read back its own value.
+	if err := cam.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := newDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.connect(); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	cam = d
+	if format, _, err := d.config("imageformat"); format != "RAW" || err != nil {
+		t.Errorf("the image format is %q, %v in a new connection, want RAW", format, err)
+	}
+	for s, want := range next {
+		if value, _, err := cam.Setting(s); value != want || err != nil {
+			t.Errorf("%s is %q, %v in a new connection, want %s", s, value, err, want)
+		}
+	}
+
+	// Between two live view frames.
+	if _, err := cam.LiveViewFrame(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := cam.SetSetting(camera.Shutter, old[camera.Shutter]); err != nil {
+		t.Errorf("during live view: %v", err)
+	}
+	t.Logf("the shutter was set back in %v during live view", time.Since(start).Round(time.Millisecond))
+	if _, err := cam.LiveViewFrame(); err != nil {
+		t.Errorf("the frame after it: %v", err)
 	}
 }
 
