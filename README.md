@@ -2,8 +2,8 @@
 
 Consistent, color-accurate coin photos from a copy stand and a DSLR.
 
-> **Status:** early. So far it shows the camera's live view in a browser, see
-> [Running it](#running-it). Everything else on this page is still planned.
+> **Status:** early. So far it shows the camera's live view in a browser and sets the
+> exposure, see [Running it](#running-it). Everything else on this page is still planned.
 
 Photographing one coin well is hard. Photographing hundreds so that they all
 match is harder: the light drifts, white balance wanders, and every shiny or
@@ -58,6 +58,10 @@ it off and take the battery out.
 
 Live view pauses when the page has had no mouse, keyboard or touch input for 10 minutes, so
 the camera's sensor can cool down. A button on the page starts it again.
+
+On the page you choose the ISO, the shutter and the aperture from the values that the camera
+offers. The buttons beside each one go to the next darker or brighter of those values. All
+of that needs the mode dial on M, and the page says so when it isn't.
 
 You can start coinbench before the camera is on. While there is no camera, the page says
 `No camera` and why, and coinbench keeps looking for it every few seconds. The same goes
