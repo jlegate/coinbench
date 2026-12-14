@@ -82,8 +82,14 @@ func waitFor(t *testing.T, what string, done func() bool) {
 
 func startServer(t *testing.T, open func() (camera.Camera, error)) *testServer {
 	t.Helper()
+	return startServerOn(t, 0, open)
+}
+
+// startServerOn takes the port. 0 picks a free one.
+func startServerOn(t *testing.T, port int, open func() (camera.Camera, error)) *testServer {
+	t.Helper()
 	sess := newSession(t, open)
-	ln, err := Listen(0)
+	ln, err := Listen(port)
 	if err != nil {
 		t.Fatal(err)
 	}
