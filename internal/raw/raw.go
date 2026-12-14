@@ -43,6 +43,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"unsafe"
 )
 
@@ -102,6 +103,10 @@ func Decode(data []byte) (*Image, error) {
 	m.pix = unsafe.Slice((*uint16)(pix), m.stride*int(lr.sizes.raw_height))
 	for c := range m.blacks {
 		m.blacks[c] = int(lr.color.black + lr.color.cblack[c])
+	}
+	if m.white <= slices.Max(m.blacks[:]) {
+		m.Close()
+		return nil, errors.New("raw: the white level is not above the black level")
 	}
 	return m, nil
 }
