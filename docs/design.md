@@ -410,8 +410,8 @@ still work.
   detector on.
 - The correction math is plain Go, tested with known inputs. Clipped, black and zero
   measurements have to return errors, never infinity or NaN.
-- The LibRaw tests use a small generated RAW file, because a real one is too big to
-  keep in the repo.
+- The LibRaw tests generate a small DNG with known values, because a real RAW file is too
+  big to keep in the repo.
 - The driver needs the real camera, so its PRs carry manual steps.
 - `-fake` runs the whole thing without a camera, for working on the page.
 - The page is tested in headless Chrome, which `go test` starts and ends. That Chrome keeps
@@ -437,8 +437,6 @@ its core (`exif.c`) as GPL 2 or later. Both can be used from a GPL 3 program.
 
 ## Open questions
 
-- What generates the small RAW file for the tests? A minimal DNG is the likely
-  answer, but that hasn't been tried.
 - Should the JPEG carry a color profile and camera metadata? Go's JPEG encoder
   writes neither.
 - How many clipped pixels should the highlight check allow? This needs testing with real
