@@ -56,11 +56,14 @@ changes the port from 8080, and `-fake` runs without a camera. Stop coinbench wi
 which turns live view off. Don't kill it: the camera can stop answering until you switch
 it off and take the battery out.
 
+Live view pauses when the page has had no mouse, keyboard or touch input for 10 minutes, so
+the camera's sensor can cool down. A button on the page starts it again.
+
 You can start coinbench before the camera is on. While there is no camera, the page says
 `No camera` and why, and coinbench keeps looking for it every few seconds. The same goes
 for a camera that is unplugged, switched off or out of battery. Live view comes back by
-itself. Right after you plug the camera in, the page can say for a few seconds that it is
-in use by another program.
+itself, unless the page has paused. Right after you plug the camera in, the page can say
+for a few seconds that it is in use by another program.
 
 ## License
 

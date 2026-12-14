@@ -178,6 +178,11 @@ Each viewer only ever gets the newest frame. A slow browser skips frames and
 doesn't hold anyone up. Live view stops when nobody is watching, because it drains
 the battery.
 
+Live view also heats up the sensor. So a page with no mouse, keyboard or touch input for
+10 minutes stops watching and shows a button that starts live view again. Each page counts
+for itself: with several pages open, live view stays on until the last one pauses. The
+server doesn't check for input.
+
 A command that fails returns its error to the caller and live view carries on. If
 the camera disconnects, waiting commands fail and the page shows it. The session
 learns that the camera is gone when a frame or a command fails because of it. While
@@ -186,7 +191,8 @@ session has no camera, also at the start, it tries to connect at once. After eac
 try it waits longer: 1 s, 2 s, 4 s, then 5 s.
 
 A browser doesn't tell the page that a stream has ended. So the page gives each stream
-an id and asks with the status whether it is still open. If not, it starts a new one.
+an id and asks with the status whether it is still open. If not, it starts a new one,
+unless it is paused.
 The server ends a stream when a frame can't be written within 2 s, so a browser that
 stopped reading doesn't keep live view on.
 
