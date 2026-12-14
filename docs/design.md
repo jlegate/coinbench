@@ -208,7 +208,8 @@ for a rough estimate.
 
 ### What a profile stores
 
-Each setup has its own profile.
+Each setup has its own profile. It's a JSON file in `coinbench/profiles` in your config
+folder, which is normally `~/.config`.
 
 ```json
 {
@@ -232,7 +233,7 @@ Each setup has its own profile.
 | `jpegLevel` | How bright it should be in the JPEG, in linear light |
 | `tint` | The background's red and blue relative to the grey card. 1 is neutral |
 | `reference` | The background's red/green and blue/green in the photo that set the target |
-| `tolerance` | How close calibration has to get, in stops |
+| `tolerance` | How close calibration has to get, from 0.2 to 1 stop |
 | `iso`, `aperture`, `shutter` | Camera settings. Calibration updates the shutter |
 
 `target` and `jpegLevel` are separate because the background is usually white. It
@@ -240,6 +241,14 @@ needs room below clipping in the RAW file, but should still look white in the JP
 The page warns if the target is less than one stop below clipping.
 
 The values above are examples.
+
+You can save a profile before it's finished. Zero means "not set yet" for the sampling
+region, `target`, `jpegLevel`, `tint` and `reference`.
+
+The file has the name of the profile. So a name can't be empty, contain slashes,
+backslashes or `..`, end in a dot, or be longer than 250 bytes. If you edit a file by hand,
+`name` has to match the file's name, and `tolerance` has to be there. coinbench refuses the
+file when a field is misspelled or a value is out of range.
 
 ### Setting up a profile
 
