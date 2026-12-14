@@ -59,7 +59,7 @@ func (r *recorder) StopLiveView() error {
 
 func (r *recorder) Close() error {
 	defer r.call()()
-	time.Sleep(10 * time.Millisecond) // shows who doesn't wait for it
+	time.Sleep(closeTime) // shows who doesn't wait for it
 	return r.Fake.Close()
 }
 
@@ -68,15 +68,64 @@ func (r *recorder) closed() bool {
 	return errors.Is(err, camera.ErrClosed)
 }
 
-func start(t *testing.T, r *recorder) *Session {
+// opens is what the session opens: each camera in turn, where nil is a try
+// that finds none. After the last one there is no camera either.
+type opens struct {
+	mu      sync.Mutex
+	cameras []camera.Camera
+	began   time.Time
+	tries   []time.Duration // when each try came
+}
+
+func (o *opens) open() (camera.Camera, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.tries = append(o.tries, time.Since(o.began))
+	if len(o.cameras) == 0 {
+		return nil, camera.ErrNoCamera
+	}
+	cam := o.cameras[0]
+	o.cameras = o.cameras[1:]
+	if cam == nil {
+		return nil, camera.ErrNoCamera
+	}
+	return cam, nil
+}
+
+// wantTries checks when the tries came, written like "[0s 1s 3s]".
+func (o *opens) wantTries(t *testing.T, want string) {
 	t.Helper()
-	s := New(func() (camera.Camera, error) {
-		return r, nil
-	})
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if got := fmt.Sprint(o.tries); got != want {
+		t.Errorf("tries came at %s, want %s", got, want)
+	}
+}
+
+// startWith starts a session that finds cameras in turn, nil for a try that
+// finds none.
+func startWith(t *testing.T, cameras ...camera.Camera) (*Session, *opens) {
+	t.Helper()
+	o := &opens{
+		cameras: cameras,
+		began:   time.Now(),
+	}
+	s := New(o.open)
 	t.Cleanup(s.Close)
 	synctest.Wait()
+	return s, o
+}
+
+// start starts a session that finds r, once.
+func start(t *testing.T, r *recorder) *Session {
+	t.Helper()
+	s, _ := startWith(t, r)
 	return s
 }
+
+var noCamera = Status{Error: "no camera found"}
+
+const closeTime = 10 * time.Millisecond
 
 func watch(t *testing.T, s *Session) *Viewer {
 	t.Helper()
@@ -409,13 +458,16 @@ func TestModelFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newRecorder()
 		r.Fail(errBoom)
-		s := start(t, r)
+		s, o := startWith(t, r)
 		time.Sleep(time.Second)
 		wantStatus(t, s, Status{Error: "boom"})
 		wantNotConnected(t, s)
 		if !r.closed() {
 			t.Error("the camera is still open")
 		}
+		time.Sleep(time.Second)
+		o.wantTries(t, "[0s 1.01s]")
+		wantStatus(t, s, noCamera)
 	})
 }
 
@@ -447,8 +499,10 @@ func TestDisconnectDuringCommand(t *testing.T) {
 		if !errors.Is(err, camera.ErrDisconnected) {
 			t.Errorf("Do: got %v, want %v", err, gone)
 		}
-		wantStatus(t, s, Status{Error: gone.Error()})
 		wantEnded(t, v)
+		// It has looked for the camera again by now.
+		synctest.Wait()
+		wantStatus(t, s, noCamera)
 		wantNotConnected(t, s)
 		if !r.closed() {
 			t.Error("the camera is still open")
@@ -494,5 +548,220 @@ func TestFirstFrameFails(t *testing.T) {
 		v.Close()
 		time.Sleep(time.Second)
 		wantStatus(t, s, connected)
+	})
+}
+
+func TestWaitsLongerEachTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, o := startWith(t)
+		wantStatus(t, s, noCamera)
+		wantNotConnected(t, s)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		o.wantTries(t, "[0s 1s 3s 7s 12s 17s 22s 27s]")
+		wantStatus(t, s, noCamera)
+	})
+}
+
+func TestCameraComesLater(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRecorder()
+		s, o := startWith(t, nil, nil, nil, r)
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		wantStatus(t, s, noCamera)
+		if _, err := s.Watch(); !errors.Is(err, ErrNotConnected) {
+			t.Errorf("Watch: got %v, want %v", err, ErrNotConnected)
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		wantStatus(t, s, connected)
+		nextFrame(t, watch(t, s))
+		if err := s.Do(t.Context(), nothing); err != nil {
+			t.Errorf("Do: %v", err)
+		}
+		time.Sleep(time.Minute)
+		o.wantTries(t, "[0s 1s 3s 7s]")
+	})
+}
+
+func TestReconnectDuringLiveView(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, second := newRecorder(), newRecorder()
+		s, _ := startWith(t, first, nil, nil, second)
+		v := watch(t, s)
+		nextFrame(t, v)
+		time.Sleep(time.Minute)
+
+		first.Disconnect()
+		wantEnded(t, v)
+		wantStatus(t, s, Status{Error: "frame: camera disconnected"})
+		wantNotConnected(t, s)
+		if !first.closed() {
+			t.Error("the first camera is still open")
+		}
+		time.Sleep(time.Second)
+		wantStatus(t, s, noCamera)
+
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		wantStatus(t, s, connected)
+		if second.LiveView() {
+			t.Error("live view is on with nobody watching")
+		}
+		nextFrame(t, watch(t, s))
+	})
+}
+
+func TestReconnectDuringCommand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, second := newRecorder(), newRecorder()
+		s, _ := startWith(t, first, second)
+		v := watch(t, s)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			err := s.Do(t.Context(), func(camera.Camera) error {
+				time.Sleep(time.Second)
+				return fmt.Errorf("set iso: %w", camera.ErrDisconnected)
+			})
+			if !errors.Is(err, camera.ErrDisconnected) {
+				t.Errorf("running command: got %v, want %v", err, camera.ErrDisconnected)
+			}
+		})
+		time.Sleep(100 * time.Millisecond)
+		for range 3 {
+			wg.Go(func() {
+				err := s.Do(t.Context(), func(camera.Camera) error {
+					t.Error("a waiting command ran")
+					return nil
+				})
+				if !errors.Is(err, ErrNotConnected) {
+					t.Errorf("waiting command: got %v, want %v", err, ErrNotConnected)
+				}
+			})
+		}
+		wg.Wait()
+		wantEnded(t, v)
+		if !first.closed() {
+			t.Error("the first camera is still open")
+		}
+
+		synctest.Wait()
+		wantStatus(t, s, connected)
+		err := s.Do(t.Context(), func(c camera.Camera) error {
+			if c != camera.Camera(second) {
+				t.Error("the command got the first camera")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Errorf("Do after reconnecting: %v", err)
+		}
+	})
+}
+
+func TestWaitStartsOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRecorder()
+		s, o := startWith(t, nil, nil, nil, r)
+		time.Sleep(10 * time.Second)
+		err := s.Do(t.Context(), func(camera.Camera) error {
+			return camera.ErrDisconnected
+		})
+		if !errors.Is(err, camera.ErrDisconnected) {
+			t.Errorf("Do: got %v, want %v", err, camera.ErrDisconnected)
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		o.wantTries(t, "[0s 1s 3s 7s 10.01s 11.01s 13.01s]")
+	})
+}
+
+func TestDisconnectWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, second := newRecorder(), newRecorder()
+		s, o := startWith(t, first, nil, second)
+		time.Sleep(time.Hour + time.Second)
+		wantStatus(t, s, connected)
+		o.wantTries(t, "[0s]")
+
+		first.Disconnect()
+		time.Sleep(4*time.Second + closeTime)
+		synctest.Wait()
+		wantStatus(t, s, noCamera)
+		if !first.closed() {
+			t.Error("the first camera is still open")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		wantStatus(t, s, connected)
+		// The check, the close, and a second later.
+		o.wantTries(t, "[0s 1h0m5.01s 1h0m6.01s]")
+		if second.LiveView() {
+			t.Error("live view is on with nobody watching")
+		}
+	})
+}
+
+// Only ErrDisconnected says that the camera is gone.
+func TestIdleCheckFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRecorder()
+		s, o := startWith(t, r)
+		r.Fail(errBoom)
+		time.Sleep(time.Minute)
+		wantStatus(t, s, connected)
+		o.wantTries(t, "[0s]")
+	})
+}
+
+func TestCloseWhileWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, o := startWith(t)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+
+		begin := time.Now()
+		s.Close()
+		if took := time.Since(begin); took != 0 {
+			t.Errorf("Close took %v", took)
+		}
+		wantStatus(t, s, Status{})
+		time.Sleep(time.Minute)
+		o.wantTries(t, "[0s 1s 3s 7s]")
+	})
+}
+
+func TestCloseDuringTry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRecorder()
+		tries := 0
+		s := New(func() (camera.Camera, error) {
+			tries++
+			if tries == 1 {
+				return nil, camera.ErrNoCamera
+			}
+			// Like a camera that takes its time to answer.
+			time.Sleep(time.Minute)
+			return r, nil
+		})
+		time.Sleep(2 * time.Second)
+		wantStatus(t, s, noCamera)
+
+		begin := time.Now()
+		s.Close()
+		if took := time.Since(begin); took != 59*time.Second+closeTime {
+			t.Errorf("Close took %v, want the 59 s that the try had left", took)
+		}
+		if !r.closed() {
+			t.Error("the camera that the try found is still open")
+		}
+		wantStatus(t, s, Status{})
+		time.Sleep(time.Minute)
+		if tries != 2 {
+			t.Errorf("%d tries, want 2", tries)
+		}
 	})
 }

@@ -13,6 +13,8 @@ var (
 
 // Camera is one connected camera. It is not safe for concurrent use.
 type Camera interface {
+	// Model returns ErrDisconnected once the camera is gone. It doesn't
+	// talk to the camera.
 	Model() (string, error)
 
 	// LiveViewFrame returns the next live view frame as a JPEG. It turns

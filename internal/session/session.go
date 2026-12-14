@@ -16,8 +16,17 @@ var (
 	ErrNotConnected = errors.New("camera is not connected")
 )
 
-// A driver that fails at once would keep the loop spinning without this.
-const frameRetryDelay = 500 * time.Millisecond
+const (
+	// A driver that fails at once would keep the loop spinning without this.
+	frameRetryDelay = 500 * time.Millisecond
+
+	// The wait after a failed try to connect. It doubles up to the longest.
+	firstConnectDelay   = time.Second
+	longestConnectDelay = 5 * time.Second
+
+	// How often to check that the camera is still there while nobody watches.
+	idleCheckInterval = 5 * time.Second
+)
 
 type Status struct {
 	Connected bool   `json:"connected"`
@@ -50,8 +59,8 @@ type command struct {
 	result chan error
 }
 
-// New starts a session that opens the camera itself. Close() waits for open(),
-// however long that takes.
+// New starts a session that opens the camera itself, and again whenever it has
+// none. Close() waits for open(), however long that takes.
 func New(open func() (camera.Camera, error)) *Session {
 	s := &Session{
 		open:     open,
@@ -138,9 +147,9 @@ func (v *Viewer) Close() {
 
 func (s *Session) run() {
 	defer close(s.done)
-	s.connect()
 	defer s.drop("")
 
+	delay := firstConnectDelay
 	var retry <-chan time.Time
 	for {
 		select {
@@ -152,6 +161,15 @@ func (s *Session) run() {
 		default:
 		}
 
+		if s.cam == nil && retry == nil {
+			s.connect()
+			if s.cam != nil {
+				delay = firstConnectDelay
+			} else {
+				retry = time.After(delay)
+				delay = min(2*delay, longestConnectDelay)
+			}
+		}
 		if s.cam != nil && retry == nil {
 			watched := s.watched()
 			if watched || s.live {
@@ -163,6 +181,10 @@ func (s *Session) run() {
 			}
 		}
 
+		var idle <-chan time.Time
+		if s.cam != nil {
+			idle = time.After(idleCheckInterval)
+		}
 		select {
 		case <-s.quit:
 			return
@@ -170,6 +192,10 @@ func (s *Session) run() {
 			s.exec(cmd)
 		case <-retry:
 			retry = nil
+		case <-idle:
+			if _, err := s.cam.Model(); errors.Is(err, camera.ErrDisconnected) {
+				s.drop(err.Error())
+			}
 		case <-s.wake:
 		}
 	}

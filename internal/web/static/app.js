@@ -3,8 +3,11 @@
 const camera = document.getElementById("camera");
 const live = document.getElementById("live");
 
+// The id of the stream that the picture shows.
+let stream = "";
+
 async function readStatus() {
-  const response = await fetch("/api/status");
+  const response = await fetch(`/api/status?stream=${stream}`);
   if (!response.ok) {
     throw new Error(`status ${response.status}`);
   }
@@ -15,14 +18,13 @@ function describe({ connected, model, error }) {
   if (connected) {
     return error ? `${model}: ${error}` : model;
   }
-  return `No camera: ${error || "connecting"}`;
+  return error ? `No camera: ${error}. Still looking for it.` : "Looking for the camera";
 }
 
 function showLive() {
-  if (live.hidden) {
-    live.src = "/live.mjpg";
-    live.hidden = false;
-  }
+  stream = crypto.randomUUID();
+  live.src = `/live.mjpg?id=${stream}`;
+  live.hidden = false;
 }
 
 function hideLive() {
@@ -34,10 +36,11 @@ async function update() {
   try {
     const status = await readStatus();
     camera.textContent = describe(status.camera);
-    if (status.camera.connected) {
-      showLive();
-    } else {
+    if (!status.camera.connected) {
       hideLive();
+    } else if (!status.streaming) {
+      // The browser doesn't say when the server has ended the stream.
+      showLive();
     }
   } catch {
     camera.textContent = "coinbench is not running";

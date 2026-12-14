@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -31,6 +32,26 @@ func openFails() (camera.Camera, error) {
 	return nil, errors.New("no camera found")
 }
 
+// cameras returns an open() that finds each camera once, and none after that.
+func cameras(found ...camera.Camera) func() (camera.Camera, error) {
+	var mu sync.Mutex
+	return func() (camera.Camera, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(found) == 0 {
+			return openFails()
+		}
+		cam := found[0]
+		found = found[1:]
+		return cam, nil
+	}
+}
+
+const (
+	connected = `{"camera":{"connected":true,"model":"Fake camera"}}`
+	streaming = `{"camera":{"connected":true,"model":"Fake camera"},"streaming":true}`
+)
+
 func newSession(t *testing.T, open func() (camera.Camera, error)) *session.Session {
 	t.Helper()
 	s := session.New(open)
@@ -41,9 +62,7 @@ func newSession(t *testing.T, open func() (camera.Camera, error)) *session.Sessi
 // startConnected also waits until the session has opened cam.
 func startConnected(t *testing.T, cam camera.Camera) *testServer {
 	t.Helper()
-	ts := startServer(t, func() (camera.Camera, error) {
-		return cam, nil
-	})
+	ts := startServer(t, cameras(cam))
 	waitFor(t, "the camera", func() bool {
 		return ts.session.Status().Connected
 	})
@@ -109,6 +128,15 @@ func (ts *testServer) do(t *testing.T, method, path string, headers map[string]s
 		t.Fatal(err)
 	}
 	return resp, string(body)
+}
+
+// waitStatus waits until the status, asked with query, is want.
+func (ts *testServer) waitStatus(t *testing.T, query, want string) {
+	t.Helper()
+	waitFor(t, "the status "+want, func() bool {
+		_, got := ts.do(t, "GET", "/api/status"+query, nil)
+		return strings.TrimSpace(got) == want
+	})
 }
 
 func (ts *testServer) shutDown(t *testing.T) {

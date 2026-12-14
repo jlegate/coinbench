@@ -3,12 +3,21 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"time"
 )
 
-const boundary = "frame"
+const (
+	boundary = "frame"
 
-// live streams frames as MJPEG until the client leaves, the camera goes away
-// or the server shuts down.
+	// A browser that takes longer than this to read a frame has stopped
+	// watching.
+	frameWriteTimeout = 2 * time.Second
+)
+
+// live streams frames as MJPEG until the client leaves or stops reading, the
+// camera goes away or the server shuts down. A browser doesn't tell its page
+// that a stream has ended, so the page names its stream with id and asks the
+// status about it.
 func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	viewer, err := s.session.Watch()
 	if err != nil {
@@ -16,6 +25,10 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer viewer.Close()
+	if id := r.URL.Query().Get("id"); id != "" {
+		s.streams.Store(id, nil)
+		defer s.streams.Delete(id)
+	}
 
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+boundary)
 	w.Header().Set("Cache-Control", "no-store")
@@ -35,6 +48,7 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			rc.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
 			fmt.Fprintf(w, "Content-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame))
 			w.Write(frame)
 			fmt.Fprintf(w, "\r\n--%s\r\n", boundary)

@@ -49,8 +49,7 @@ func gio(ctx context.Context, args ...string) (string, error) {
 // listing is what "gio mount -l -i" prints. There a camera's volume starts
 // without a space, and its device and its mount follow with one.
 func mountURI(listing, port string) string {
-	device := strings.ReplaceAll(strings.TrimPrefix(port, "usb:"), ",", "/")
-	want := "unix-device: '/dev/bus/usb/" + device + "'"
+	want := "unix-device: '" + deviceFile(port) + "'"
 
 	ours := false
 	for line := range strings.Lines(listing) {
@@ -68,4 +67,10 @@ func mountURI(listing, port string) string {
 		}
 	}
 	return ""
+}
+
+// deviceFile returns the file of the USB device on port, such as
+// /dev/bus/usb/001/011 for usb:001,011. It is there while the device is.
+func deviceFile(port string) string {
+	return "/dev/bus/usb/" + strings.ReplaceAll(strings.TrimPrefix(port, "usb:"), ",", "/")
 }
