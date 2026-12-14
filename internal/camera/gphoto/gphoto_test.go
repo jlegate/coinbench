@@ -5,8 +5,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,6 +68,7 @@ var cameraErrors = []error{
 	camera.ErrBusy,
 	camera.ErrNotManual,
 	camera.ErrNotOffered,
+	camera.ErrLiveViewOff,
 }
 
 // onlyError checks that err is want and none of the other camera errors. A nil
@@ -184,6 +187,8 @@ func wantClosed(t *testing.T, d *driver) {
 	_, _, err = d.Setting(camera.ISO)
 	onlyError(t, err, camera.ErrClosed)
 	onlyError(t, d.SetSetting(camera.ISO, "100"), camera.ErrClosed)
+	onlyError(t, d.SetMagnification(1, 0, 0), camera.ErrClosed)
+	wantView(t, d, whole)
 }
 
 // There is no camera, so every call that asks it fails.
@@ -482,6 +487,371 @@ func TestSettingWithoutCamera(t *testing.T) {
 	}
 	wantStart(d.SetSetting(camera.ISO, "200"), "read autoexposuremode: ")
 	wantStart(d.setConfig("iso", "200"), "set iso: ")
+}
+
+// view is what live view shows, with the part's corner in fractions of the frame.
+type view struct {
+	zoom float64
+	x, y float64
+}
+
+var (
+	whole   = view{1, 0, 0}
+	corner  = view{5, 0, 0}
+	spot    = view{5, 0.2, 0.5} // around 0.3, 0.6
+	farSpot = view{5, 0.8, 0.8}
+)
+
+func wantView(t *testing.T, cam camera.Camera, want view) {
+	t.Helper()
+	zoom, part := cam.Magnification()
+	size := 1 / float64(want.zoom)
+	near := func(a, b float64) bool {
+		return math.Abs(a-b) < 1e-9
+	}
+	if zoom != want.zoom || !near(part.X, want.x) || !near(part.Y, want.y) || !near(part.W, size) || !near(part.H, size) {
+		t.Errorf("live view shows %v, %v, want %v", zoom, part, want)
+	}
+}
+
+func TestSensorSize(t *testing.T) {
+	const (
+		// libgphoto2 2.5.31 and older
+		info = "eosversion=0,size=5184x3456,size2=5184x3456,points={{-1477,0,186,139}},select={},unknown={1000}"
+		// The same in 2.5.32 and later, and the debug line that has the size.
+		points = "{}"
+		logged = "                prop d1d3 version is 0 with 9 focus points in struct and 9 in use, size=5184x3456, size2=5184x3456"
+		// The debug line in 2.5.27.
+		loggedBefore = "event 56: decoded focus info, currentvalue of d1d3 is " + info
+	)
+	t3i := image.Pt(5184, 3456)
+	for _, tt := range []struct {
+		info, logged string
+		want         image.Point
+	}{
+		{info, "", t3i},
+		{info, logged, t3i},
+		{points, logged, t3i},
+		{points, loggedBefore, t3i},
+		{"eosversion=4,size=6960x4640,size2=1x1,points={}", "", image.Pt(6960, 4640)},
+		{points, "", image.Point{}},
+		{"no focus points returned by camera", "", image.Point{}},
+		{"bad size 1", "", image.Point{}},
+		{"", "", image.Point{}},
+		{"eosversion=0,size=5184,points={}", "", image.Point{}},
+		{"eosversion=0,size=0x3456,points={}", "", image.Point{}},
+		{"eosversion=0,size=5184x0,points={}", "", image.Point{}},
+		{points, "prop d1d3 version is 0, size=-1x3456, size2=5184x3456", image.Point{}},
+	} {
+		got, err := sensorSize(func(name string) (string, []string, error) {
+			if name != "focusinfo" {
+				t.Errorf("read %q", name)
+			}
+			return tt.info, nil, nil
+		}, func() string { return tt.logged })
+		if got != tt.want || (err == nil) != (tt.want != image.Point{}) {
+			t.Errorf("%q and %q: got %v, %v, want %v", tt.info, tt.logged, got, err, tt.want)
+		}
+		if err != nil && !strings.Contains(err.Error(), fmt.Sprintf("no sensor size in focusinfo %q or in the log", tt.info)) {
+			t.Errorf("%q: got error %q", tt.info, err)
+		}
+	}
+
+	failed := func(string) (string, []string, error) {
+		return "", nil, camera.ErrDisconnected
+	}
+	if got, err := sensorSize(failed, func() string { return logged }); got != t3i || err != nil {
+		t.Errorf("a failed read with the size logged: got %v, %v", got, err)
+	}
+	_, err := sensorSize(failed, func() string { return "" })
+	onlyError(t, err, camera.ErrDisconnected)
+}
+
+// magnify calls magnify() on a camera that shows from and has nothing behind
+// it. It returns what was written. With failAt over 0, that write fails.
+func magnify(t *testing.T, from view, live bool, failAt int, zoom, x, y float64) (*driver, []string, error) {
+	t.Helper()
+	size := 1 / float64(from.zoom)
+	d := &driver{
+		live:   live,
+		zoom:   from.zoom,
+		part:   camera.Part{X: from.x, Y: from.y, W: size, H: size},
+		sensor: image.Pt(6000, 4000),
+	}
+	var writes []string
+	err := d.magnify(func(name, value string) error {
+		writes = append(writes, name+"="+value)
+		if len(writes) == failAt {
+			return errTestWrite
+		}
+		return nil
+	}, zoom, x, y)
+	return d, writes, err
+}
+
+var errTestWrite = errors.New("write failed")
+
+func TestMagnify(t *testing.T) {
+	atSpot := []string{"eoszoomposition=1200,2000", "eoszoom=5"}
+	for _, tt := range []struct {
+		from   view
+		zoom   float64
+		x, y   float64
+		writes []string
+		want   view
+	}{
+		{whole, 5, 0.3, 0.6, atSpot, spot},
+		{whole, 5, 1, 1, []string{"eoszoomposition=4800,3200", "eoszoom=5"}, farSpot},
+		{spot, 5, 0, 0, []string{"eoszoomposition=0,0", "eoszoom=5"}, corner},
+		{spot, 5, 0.3, 0.6, atSpot, spot},
+		{spot, 1, 0.3, 0.6, []string{"eoszoom=1"}, whole},
+		{whole, 1, 0, 0, []string{"eoszoom=1"}, whole}, // 5x may have arrived and failed
+	} {
+		d, writes, err := magnify(t, tt.from, true, 0, tt.zoom, tt.x, tt.y)
+		if err != nil || !slices.Equal(writes, tt.writes) {
+			t.Errorf("%v to %v: %v, wrote %q, want %q", tt.from, tt.want, err, writes, tt.writes)
+		}
+		wantView(t, d, tt.want)
+	}
+
+	t.Run("not offered", func(t *testing.T) {
+		for _, tt := range []struct {
+			zoom float64
+			x    float64
+			live bool
+			want string
+		}{
+			{10, 0.5, true, "magnification 10"},
+			{5, 1.1, true, "position 1.1,0.5"},
+			{5, 1.1, false, "position 1.1,0.5"},
+		} {
+			d, writes, err := magnify(t, spot, tt.live, 0, tt.zoom, tt.x, 0.5)
+			onlyError(t, err, camera.ErrNotOffered)
+			if want := "the camera does not offer that value: " + tt.want; err.Error() != want || writes != nil {
+				t.Errorf("got %q, wrote %q, want %q and no write", err, writes, want)
+			}
+			wantView(t, d, spot)
+		}
+	})
+	t.Run("live view is off", func(t *testing.T) {
+		d, writes, err := magnify(t, whole, false, 0, 5, 0.3, 0.6)
+		onlyError(t, err, camera.ErrLiveViewOff)
+		if writes != nil {
+			t.Errorf("5x: wrote %q", writes)
+		}
+		wantView(t, d, whole)
+		if _, writes, err := magnify(t, whole, false, 0, 1, 0, 0); err != nil || writes != nil {
+			t.Errorf("1x: got %v, wrote %q", err, writes)
+		}
+	})
+	t.Run("the camera refuses", func(t *testing.T) {
+		for _, tt := range []struct {
+			from   view
+			failAt int
+			zoom   float64
+			writes int
+			want   view
+		}{
+			{whole, 1, 5, 1, whole},
+			{whole, 2, 5, 2, whole},
+			{spot, 1, 5, 1, spot},
+			{spot, 2, 5, 2, corner},
+			{spot, 1, 1, 1, spot},
+		} {
+			d, writes, err := magnify(t, tt.from, true, tt.failAt, tt.zoom, 0, 0)
+			if !errors.Is(err, errTestWrite) || len(writes) != tt.writes {
+				t.Errorf("%v to %vx: got %v, wrote %q, want %d", tt.from, tt.zoom, err, writes, tt.writes)
+			}
+			wantView(t, d, tt.want)
+		}
+	})
+	t.Run("the sensor size is not known", func(t *testing.T) {
+		d := unopened(t)
+		defer d.Close()
+		d.live = true
+		d.sensorErr = errors.New("no size")
+		if got := d.MagnificationChoices(); !slices.Equal(got, []float64{1}) {
+			t.Errorf("MagnificationChoices: got %v, want only 1", got)
+		}
+		write := func(name, value string) error {
+			t.Errorf("wrote %s=%s", name, value)
+			return nil
+		}
+		if err := d.magnify(write, 5, 0.5, 0.5); err == nil || err.Error() != "can't magnify on this camera: no size" {
+			t.Errorf("5x: got %v", err)
+		}
+		d.sensorErr = camera.ErrDisconnected
+		err := d.magnify(write, 5, 0.5, 0.5)
+		onlyError(t, err, nil)
+		onlyError(t, d.magnify(write, 10, 0.5, 0.5), camera.ErrNotOffered)
+		if err := d.magnify(write, 1, 0, 0); err != nil {
+			t.Errorf("1x: %v", err)
+		}
+		wantView(t, d, whole)
+		d.live = false // or Close() would ask the camera
+	})
+}
+
+// There is no camera, so every call that asks it fails.
+func TestMagnificationWithoutCamera(t *testing.T) {
+	d := unopened(t)
+	defer d.Close()
+	wantView(t, d, whole)
+	if got := d.MagnificationChoices(); !slices.Equal(got, []float64{1, 5}) {
+		t.Errorf("MagnificationChoices: got %v", got)
+	}
+	onlyError(t, d.SetMagnification(5, 0, 0), camera.ErrLiveViewOff)
+	// Both numbers are wrong, so the text shows a swap.
+	err := d.SetMagnification(5, 2, 3)
+	onlyError(t, err, camera.ErrNotOffered)
+	if err.Error() != "the camera does not offer that value: position 2,3" {
+		t.Errorf("outside the frame: got %q", err)
+	}
+	// A failed frame may have turned live view on, so now 5x asks.
+	if _, err := d.LiveViewFrame(); err == nil {
+		t.Fatal("got a frame without a camera")
+	}
+	err = d.SetMagnification(5, 0, 0)
+	onlyError(t, err, nil)
+	if !strings.HasPrefix(err.Error(), "set eoszoomposition: ") {
+		t.Errorf("5x: got %q, want it to say what failed", err)
+	}
+	wantView(t, d, whole)
+
+	// As if 5x had worked.
+	d.zoom, d.part = 5, camera.Part{X: 0.2, Y: 0.5, W: 0.2, H: 0.2}
+	err = d.SetMagnification(1, 0, 0)
+	onlyError(t, err, nil)
+	if !strings.HasPrefix(err.Error(), "set eoszoom: ") {
+		t.Errorf("1x: got %q, want it to say what failed", err)
+	}
+	wantView(t, d, spot)
+	if err := d.Close(); err == nil {
+		t.Error("Close: got no error from the stop")
+	}
+	wantView(t, d, whole)
+}
+
+// TestSensorSizeLogged needs a Canon EOS camera on USB, and
+// COINBENCH_CAMERA=open. It checks the size that libgphoto2 logs while
+// connecting against the one in focusinfo, if that has one.
+func TestSensorSizeLogged(t *testing.T) {
+	if useUSB(t) != "open" {
+		t.Skip("COINBENCH_CAMERA is not open")
+	}
+	d, err := newDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	log := logFocus()
+	defer log.stop()
+	if err := d.connect(); err != nil {
+		t.Fatal(err)
+	}
+	fromInfo, infoErr := sensorSize(d.config, func() string { return "" })
+	noInfo := func(string) (string, []string, error) {
+		return "", nil, nil
+	}
+	fromLog, logErr := sensorSize(noInfo, log.text)
+	t.Logf("logged %q, focusinfo gives %v, %v", log.text(), fromInfo, infoErr)
+	if logErr != nil || (infoErr == nil && fromLog != fromInfo) {
+		t.Errorf("from the log: %v, %v, want %v", fromLog, logErr, fromInfo)
+	}
+}
+
+// TestMagnification needs a camera on USB with a coin under it, and
+// COINBENCH_CAMERA=open. It saves frames to look at and logs where.
+func TestMagnification(t *testing.T) {
+	if useUSB(t) != "open" {
+		t.Skip("COINBENCH_CAMERA is not open")
+	}
+	cam, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cam.Close(); err != nil {
+			t.Errorf("%v, live view may still be on", err)
+		}
+	}()
+	dir, err := os.MkdirTemp("", "coinbench-magnified")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// frame saves the fifth frame from now. Only the first frame after a
+	// change can still show the old view.
+	frame := func(name string) (width int) {
+		t.Helper()
+		var data []byte
+		for range 5 {
+			next, err := cam.LiveViewFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = next
+		}
+		config, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		zoom, part := cam.Magnification()
+		t.Logf("%s: %dx%d, shows %v, %v", name, config.Width, config.Height, zoom, part)
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return config.Width
+	}
+	magnify := func(x, y float64) {
+		t.Helper()
+		if err := cam.SetMagnification(5, x, y); err != nil {
+			t.Fatalf("SetMagnification(5, %v, %v): %v", x, y, err)
+		}
+	}
+
+	if got := cam.MagnificationChoices(); !slices.Equal(got, []float64{1, 5}) {
+		t.Fatalf("MagnificationChoices: got %v", got)
+	}
+	if sensor := cam.(*driver).sensor; sensor.X == 0 || sensor.Y == 0 {
+		t.Fatalf("the sensor size is %v", sensor)
+	}
+	width := frame("1x.jpg")
+	magnify(0.5, 0.5)
+	frame("5x-middle.jpg")
+	magnify(0, 0)
+	frame("5x-top-left.jpg")
+	magnify(1, 1)
+	frame("5x-bottom-right.jpg")
+	wantView(t, cam, farSpot)
+	if err := cam.SetMagnification(1, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := frame("1x-again.jpg"); got != width {
+		t.Errorf("at 1x again the frame is %d wide, not %d", got, width)
+	}
+
+	magnify(0.5, 0.5)
+	frame("5x-before-the-stop.jpg")
+	if err := cam.StopLiveView(); err != nil {
+		t.Fatal(err)
+	}
+	wantView(t, cam, whole)
+	if err := cam.SetMagnification(5, 0, 0); !errors.Is(err, camera.ErrLiveViewOff) {
+		t.Errorf("5x with live view off: got %v, want ErrLiveViewOff", err)
+	}
+	if got := frame("1x-after-the-stop.jpg"); got != width {
+		t.Errorf("after the stop the frame is %d wide, not %d", got, width)
+	}
+
+	if err := cam.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("live view is off and the camera is closed, the frames are in %s", dir)
 }
 
 // TestSettings needs a T3i on USB with the mode dial on M, and

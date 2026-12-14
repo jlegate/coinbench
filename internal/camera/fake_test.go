@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image/jpeg"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -73,6 +74,9 @@ func wantErrors(t *testing.T, f *Fake, want error) {
 	}
 	if err := f.SetSetting(ISO, "100"); !errors.Is(err, want) {
 		t.Errorf("SetSetting: got %v, want %v", err, want)
+	}
+	if err := f.SetMagnification(1, 0, 0); !errors.Is(err, want) {
+		t.Errorf("SetMagnification: got %v, want %v", err, want)
 	}
 }
 
@@ -182,6 +186,8 @@ func TestFakeConcurrentUse(t *testing.T) {
 	loop(func() { f.Model() })
 	loop(func() { f.Setting(Shutter) })
 	loop(func() { f.SetSetting(Shutter, "1/60") })
+	loop(func() { f.SetMagnification(5, 0.5, 0.5) })
+	loop(func() { f.Magnification() })
 	for range 3 {
 		readFrame(t, f)
 	}
@@ -251,4 +257,136 @@ func TestFakeSettings(t *testing.T) {
 	if value, _, _ := NewFake().Setting(ISO); value != "100" {
 		t.Errorf("a new fake has ISO %q", value)
 	}
+}
+
+// near allows for rounding.
+func near(a, b Part) bool {
+	const most = 1e-9
+	return math.Abs(a.X-b.X) < most && math.Abs(a.Y-b.Y) < most && math.Abs(a.W-b.W) < most && math.Abs(a.H-b.H) < most
+}
+
+func TestMagnifiedPart(t *testing.T) {
+	canon, other := []float64{1, 5}, []float64{1, 4, 8, 5.9}
+	for _, tt := range []struct {
+		choices []float64
+		zoom    float64
+		x, y    float64
+		want    Part
+	}{
+		{canon, 1, 0.3, 0.6, WholeFrame},
+		{canon, 1, -1, math.NaN(), WholeFrame}, // the position is not used at 1x
+		{canon, 5, 0.3, 0.6, Part{0.2, 0.5, 0.2, 0.2}},
+		{canon, 5, 0, 0.5, Part{0, 0.4, 0.2, 0.2}},
+		{canon, 5, 0.5, 0, Part{0.4, 0, 0.2, 0.2}},
+		{canon, 5, 1, 0.95, Part{0.8, 0.8, 0.2, 0.2}},
+		{other, 4, 0.5, 0.25, Part{0.375, 0.125, 0.25, 0.25}},
+		{other, 8, 1, 1, Part{0.875, 0.875, 0.125, 0.125}},
+		{other, 5.9, 0.5, 0.5, Part{0.5 - 0.5/5.9, 0.5 - 0.5/5.9, 1 / 5.9, 1 / 5.9}},
+	} {
+		got, err := MagnifiedPart(tt.choices, tt.zoom, tt.x, tt.y)
+		if err != nil || !near(got, tt.want) {
+			t.Errorf("%v at %v,%v: got %v, %v, want %v", tt.zoom, tt.x, tt.y, got, err, tt.want)
+		}
+	}
+
+	for _, tt := range []struct {
+		choices []float64
+		zoom    float64
+		x, y    float64
+		want    string
+	}{
+		{canon, 10, 0.5, 0.5, "magnification 10"},
+		{canon, 4, 0.5, 0.5, "magnification 4"},
+		{canon, 0, 0.5, 0.5, "magnification 0"},
+		{canon, -5, 0.5, 0.5, "magnification -5"},
+		{canon, 5.1, 0.5, 0.5, "magnification 5.1"},
+		{canon, math.NaN(), 0.5, 0.5, "magnification NaN"},
+		{other, 5, 0.5, 0.5, "magnification 5"},
+		{canon, 5, -0.1, 0.5, "position -0.1,0.5"},
+		{canon, 5, 1.1, 0.5, "position 1.1,0.5"},
+		{canon, 5, 0.5, -0.1, "position 0.5,-0.1"},
+		{canon, 5, 0.5, 1.1, "position 0.5,1.1"},
+		{canon, 5, math.NaN(), 0.5, "position NaN,0.5"},
+		{canon, 5, 0.5, math.NaN(), "position 0.5,NaN"},
+	} {
+		part, err := MagnifiedPart(tt.choices, tt.zoom, tt.x, tt.y)
+		want := "the camera does not offer that value: " + tt.want
+		if !errors.Is(err, ErrNotOffered) || err.Error() != want || part != (Part{}) {
+			t.Errorf("%v at %v,%v: got %v, %v, want %q", tt.zoom, tt.x, tt.y, part, err, want)
+		}
+	}
+}
+
+func TestFakeMagnification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		spot := Part{0.2, 0.5, 0.2, 0.2} // around 0.3, 0.6
+		wantShows := func(f *Fake, zoom float64, part Part, when string) {
+			t.Helper()
+			if gotZoom, got := f.Magnification(); gotZoom != zoom || !near(got, part) {
+				t.Errorf("%s: live view shows %v, %v, want %v, %v", when, gotZoom, got, zoom, part)
+			}
+		}
+		set := func(f *Fake, zoom, x, y float64) {
+			t.Helper()
+			if err := f.SetMagnification(zoom, x, y); err != nil {
+				t.Fatalf("SetMagnification(%v, %v, %v): %v", zoom, x, y, err)
+			}
+		}
+
+		f := NewFake()
+		if got := f.MagnificationChoices(); !slices.Equal(got, []float64{1, 5}) {
+			t.Errorf("MagnificationChoices: got %v", got)
+		}
+		wantShows(f, 1, WholeFrame, "at the start")
+
+		if err := f.SetMagnification(5, 0.3, 0.6); !errors.Is(err, ErrLiveViewOff) {
+			t.Errorf("5x with live view off: got %v, want ErrLiveViewOff", err)
+		}
+		if err := f.SetMagnification(10, 0.3, 0.6); !errors.Is(err, ErrNotOffered) {
+			t.Errorf("10x with live view off: got %v, want ErrNotOffered", err)
+		}
+		wantShows(f, 1, WholeFrame, "after 5x with live view off")
+		set(f, 1, 0, 0)
+		if f.LiveView() {
+			t.Error("SetMagnification turned live view on")
+		}
+
+		readFrame(t, f)
+		set(f, 5, 0.3, 0.6)
+		wantShows(f, 5, spot, "after 5x")
+		boom := errors.New("boom")
+		f.Fail(boom)
+		for _, zoom := range []float64{1, 5} {
+			if err := f.SetMagnification(zoom, 0, 0); !errors.Is(err, boom) {
+				t.Errorf("%vx on a failing camera: got %v, want boom", zoom, err)
+			}
+		}
+		f.Fail(nil)
+		wantShows(f, 5, spot, "after a failed set")
+
+		set(f, 1, 0.3, 0.6)
+		wantShows(f, 1, WholeFrame, "after 1x")
+		if !f.LiveView() {
+			t.Error("1x turned live view off")
+		}
+
+		set(f, 5, 0.3, 0.6)
+		if err := f.StopLiveView(); err != nil {
+			t.Fatal(err)
+		}
+		wantShows(f, 1, WholeFrame, "after StopLiveView")
+
+		readFrame(t, f)
+		set(f, 5, 0.3, 0.6)
+		f.Disconnect()
+		wantShows(f, 1, WholeFrame, "after Disconnect")
+
+		f = NewFake()
+		readFrame(t, f)
+		set(f, 5, 0.3, 0.6)
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		wantShows(f, 1, WholeFrame, "after Close")
+	})
 }
