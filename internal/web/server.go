@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ var static embed.FS
 
 type Server struct {
 	session *session.Session
+	streams sync.Map // the ids of the open live view streams
 }
 
 func New(s *session.Session) *Server {
@@ -116,10 +118,16 @@ func allowedSite(r *http.Request) bool {
 
 type statusResponse struct {
 	Camera session.Status `json:"camera"`
+	// Streaming is whether the live view stream that the request names is open.
+	Streaming bool `json:"streaming,omitempty"`
 }
 
-func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, statusResponse{Camera: s.session.Status()})
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	_, streaming := s.streams.Load(r.URL.Query().Get("stream"))
+	writeJSON(w, http.StatusOK, statusResponse{
+		Camera:    s.session.Status(),
+		Streaming: streaming,
+	})
 }
 
 func writeError(w http.ResponseWriter, code int, err error) {

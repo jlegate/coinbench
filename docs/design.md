@@ -1,7 +1,6 @@
 # coinbench design
 
-Status: in progress. Live view works. The rest, such as reconnecting to the camera, is
-still planned.
+Status: in progress. Live view works. The rest, such as taking photos, is still planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -49,7 +48,8 @@ planned.
   is soft.
 - Leave some bare background visible in every photo.
 - Have a grey card ready for each new setup.
-- If you're copying photos off the card, let it finish before you start coinbench.
+- If you're copying photos off the card, let it finish before you start coinbench. While
+  coinbench runs, it takes the camera for itself each time you plug it in.
 
 ## Overview
 
@@ -145,7 +145,8 @@ If gvfs refuses, or if some other program has the camera, the page says so.
 Once coinbench has the camera, gvfs can't take it back. coinbench repeats these steps
 each time it reconnects.
 
-With more than one camera on USB, coinbench stops and names them.
+With more than one camera on USB, the page names them. coinbench connects once only one
+is left.
 
 ### Session
 
@@ -161,8 +162,16 @@ doesn't hold anyone up. Live view stops when nobody is watching, because it drai
 the battery.
 
 A command that fails returns its error to the caller and live view carries on. If
-the camera disconnects, waiting commands fail, the page shows it, and the session
-retries with increasing delays.
+the camera disconnects, waiting commands fail and the page shows it. The session
+learns that the camera is gone when a frame or a command fails because of it. While
+nobody is watching, it checks every 5 s whether the camera is still on USB. Whenever the
+session has no camera, also at the start, it tries to connect at once. After each failed
+try it waits longer: 1 s, 2 s, 4 s, then 5 s.
+
+A browser doesn't tell the page that a stream has ended. So the page gives each stream
+an id and asks with the status whether it is still open. If not, it starts a new one.
+The server ends a stream when a frame can't be written within 2 s, so a browser that
+stopped reading doesn't keep live view on.
 
 ## Exposure and color
 
@@ -374,7 +383,7 @@ sharper. To focus, move the camera until the number peaks.
 
 | Endpoint | Does |
 |---|---|
-| `GET /api/status` | Camera, battery, warnings, what's running |
+| `GET /api/status` | Camera, battery, warnings, what's running, whether the page's stream is open |
 | `GET /live.mjpg` | Live view as MJPEG |
 | `GET`, `PUT /api/settings` | Exposure settings and the allowed choices |
 | `PUT /api/magnification` | Magnification and position |

@@ -5,7 +5,15 @@ package gphoto
 
 /*
 #cgo pkg-config: libgphoto2
+#include <malloc.h>
 #include <gphoto2/gphoto2.h>
+
+// Each look for a camera needs about 7 MB, and malloc() would keep that much
+// for every thread that has looked. With one arena the threads share it. Go
+// starts threads before its init() functions run, so that would be too late.
+__attribute__((constructor)) static void use_one_arena(void) {
+	mallopt(M_ARENA_MAX, 1);
+}
 
 // Only the port is set, so gp_camera_init() finds the model for it.
 static int open_camera(Camera *cam, CameraList *found, int i) {
@@ -52,6 +60,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"strings"
 	"unsafe"
 
@@ -59,9 +69,10 @@ import (
 )
 
 type driver struct {
-	cam   *C.Camera // nil once closed
-	model string
-	port  string // of the camera that connect() chose, such as usb:001,011
+	cam    *C.Camera // nil once closed
+	model  string
+	port   string // of the camera that connect() chose, such as usb:001,011
+	device string // the camera's file once connected, see deviceFile()
 	// live is whether live view may be on. The camera can't be asked: its
 	// viewfinder setting still reads 1 after a stop.
 	live bool
@@ -152,12 +163,19 @@ func (d *driver) connect() error {
 		return err
 	}
 	d.model = found[i].name
+	d.device = deviceFile(d.port)
 	return nil
 }
 
 func (d *driver) Model() (string, error) {
 	if d.cam == nil {
 		return "", camera.ErrClosed
+	}
+	if d.device != "" {
+		// Any other error says nothing about the camera.
+		if _, err := os.Stat(d.device); errors.Is(err, fs.ErrNotExist) {
+			return "", camera.ErrDisconnected
+		}
 	}
 	return d.model, nil
 }
