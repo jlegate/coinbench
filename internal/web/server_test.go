@@ -11,33 +11,73 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/session"
 )
 
 // Without a timeout, a server that hangs would hang the test too.
-const clientTimeout = 2 * time.Second
+const clientTimeout = 4 * time.Second
 
 type testServer struct {
-	port   int
-	client *http.Client
-	stop   context.CancelFunc
-	done   chan error
+	session *session.Session
+	port    int
+	client  *http.Client
+	stop    context.CancelFunc
+	done    chan error
 }
 
-func startServer(t *testing.T) *testServer {
+func openFails() (camera.Camera, error) {
+	return nil, errors.New("no camera found")
+}
+
+func newSession(t *testing.T, open func() (camera.Camera, error)) *session.Session {
 	t.Helper()
+	s := session.New(open)
+	t.Cleanup(s.Close)
+	return s
+}
+
+// startConnected also waits until the session has opened cam.
+func startConnected(t *testing.T, cam camera.Camera) *testServer {
+	t.Helper()
+	ts := startServer(t, func() (camera.Camera, error) {
+		return cam, nil
+	})
+	waitFor(t, "the camera", func() bool {
+		return ts.session.Status().Connected
+	})
+	return ts
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("gave up waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func startServer(t *testing.T, open func() (camera.Camera, error)) *testServer {
+	t.Helper()
+	sess := newSession(t, open)
 	ln, err := Listen(0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &testServer{
-		port:   ln.Addr().(*net.TCPAddr).Port,
-		client: &http.Client{Transport: &http.Transport{}, Timeout: clientTimeout},
-		stop:   cancel,
-		done:   make(chan error, 1),
+		session: sess,
+		port:    ln.Addr().(*net.TCPAddr).Port,
+		client:  &http.Client{Transport: &http.Transport{}, Timeout: clientTimeout},
+		stop:    cancel,
+		done:    make(chan error, 1),
 	}
 	go func() {
-		ts.done <- New().Serve(ctx, ln)
+		ts.done <- New(sess).Serve(ctx, ln)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -71,8 +111,22 @@ func (ts *testServer) do(t *testing.T, method, path string, headers map[string]s
 	return resp, string(body)
 }
 
+func (ts *testServer) shutDown(t *testing.T) {
+	t.Helper()
+	ts.stop()
+	select {
+	case err := <-ts.done:
+		if err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	// Well before the client gives up, which would end a stream too.
+	case <-time.After(clientTimeout / 2):
+		t.Fatal("Serve didn't return")
+	}
+}
+
 func TestLocalOnly(t *testing.T) {
-	ts := startServer(t)
+	ts := startServer(t, openFails)
 	own := fmt.Sprintf("127.0.0.1:%d", ts.port)
 	localhost := fmt.Sprintf("localhost:%d", ts.port)
 
@@ -105,7 +159,7 @@ func TestLocalOnly(t *testing.T) {
 		{"Sec-Fetch-Site": "other"},
 	}
 	for _, headers := range refused {
-		for _, path := range []string{"/", "/api/status", "/nope"} {
+		for _, path := range []string{"/", "/api/status", "/live.mjpg", "/nope"} {
 			if resp, _ := ts.do(t, "GET", path, headers); resp.StatusCode != http.StatusForbidden {
 				t.Errorf("%s with %v: got %d, want 403", path, headers, resp.StatusCode)
 			}
@@ -114,7 +168,7 @@ func TestLocalOnly(t *testing.T) {
 }
 
 func TestLinkFromAnotherSite(t *testing.T) {
-	ts := startServer(t)
+	ts := startServer(t, openFails)
 	for _, site := range []string{"cross-site", "same-site"} {
 		for _, tt := range []struct {
 			path string
@@ -126,6 +180,8 @@ func TestLinkFromAnotherSite(t *testing.T) {
 			{"/", "image", http.StatusForbidden},
 			{"/api/status", "document", http.StatusForbidden},
 			{"/app.js", "document", http.StatusForbidden},
+			{"/live.mjpg", "image", http.StatusForbidden},
+			{"/live.mjpg", "document", http.StatusForbidden},
 		} {
 			headers := map[string]string{
 				"Sec-Fetch-Site": site,
@@ -139,7 +195,7 @@ func TestLinkFromAnotherSite(t *testing.T) {
 }
 
 func TestRoutes(t *testing.T) {
-	ts := startServer(t)
+	ts := startServer(t, openFails)
 	for _, tt := range []struct {
 		method   string
 		path     string
@@ -165,9 +221,9 @@ func TestRoutes(t *testing.T) {
 }
 
 func TestStatus(t *testing.T) {
-	ts := startServer(t)
+	ts := startConnected(t, camera.NewFake())
 	resp, body := ts.do(t, "GET", "/api/status", nil)
-	if want := `{"camera":{"connected":false}}`; strings.TrimSpace(body) != want {
+	if want := `{"camera":{"connected":true,"model":"Fake camera"}}`; strings.TrimSpace(body) != want {
 		t.Errorf("got %s, want %s", body, want)
 	}
 	if got := resp.Header.Get("Content-Type"); got != "application/json" {
@@ -175,6 +231,19 @@ func TestStatus(t *testing.T) {
 	}
 	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
 		t.Errorf("Cache-Control is %q", got)
+	}
+}
+
+func TestStatusWhileOpening(t *testing.T) {
+	release := make(chan struct{})
+	ts := startServer(t, func() (camera.Camera, error) {
+		<-release
+		return openFails()
+	})
+	t.Cleanup(func() { close(release) })
+	_, body := ts.do(t, "GET", "/api/status", nil)
+	if want := `{"camera":{"connected":false}}`; strings.TrimSpace(body) != want {
+		t.Errorf("got %s, want %s", body, want)
 	}
 }
 
@@ -203,19 +272,11 @@ func TestListen(t *testing.T) {
 }
 
 func TestShutdown(t *testing.T) {
-	ts := startServer(t)
+	ts := startServer(t, openFails)
 	// Leaves a kept-alive connection open.
 	ts.do(t, "GET", "/api/status", nil)
 
-	ts.stop()
-	select {
-	case err := <-ts.done:
-		if err != nil {
-			t.Errorf("Serve: %v", err)
-		}
-	case <-time.After(clientTimeout):
-		t.Fatal("Serve didn't return")
-	}
+	ts.shutDown(t)
 	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", ts.port))
 	if err == nil {
 		conn.Close()
@@ -226,13 +287,14 @@ func TestShutdown(t *testing.T) {
 func TestStopBeforeStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	sess := newSession(t, openFails)
 	// Returning too early only leaves the port open some of the time.
 	for range 50 {
 		ln, err := Listen(0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := New().Serve(ctx, ln); err != nil {
+		if err := New(sess).Serve(ctx, ln); err != nil {
 			t.Fatalf("Serve: %v", err)
 		}
 		conn, err := net.Dial("tcp", ln.Addr().String())
@@ -249,9 +311,10 @@ func TestServeFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln.Close()
+	sess := newSession(t, openFails)
 	ctx, cancel := context.WithTimeout(t.Context(), clientTimeout)
 	defer cancel()
-	if err := New().Serve(ctx, ln); err == nil {
+	if err := New(sess).Serve(ctx, ln); err == nil {
 		t.Error("Serve on a closed listener returned no error")
 	}
 }
