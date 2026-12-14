@@ -45,7 +45,7 @@ Stop coinbench to copy photos.
 
 You need Linux and Go 1.27 or newer. On Ubuntu:
 
-    sudo apt install git gcc pkg-config libgphoto2-dev
+    sudo apt install git g++ pkg-config libgphoto2-dev libraw-dev
     git clone https://github.com/jlegate/coinbench
     cd coinbench
     go build ./cmd/coinbench
