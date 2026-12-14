@@ -25,14 +25,35 @@ static int open_camera(Camera *cam, CameraList *found, int i) {
 	gp_port_info_list_free(ports);
 	return rc < GP_OK ? rc : gp_camera_init(cam, NULL);
 }
+
+// value points to an int for a toggle, and is the string itself for a choice.
+static int set_config(Camera *cam, const char *name, const void *value) {
+	CameraWidget *widget = NULL; // a get can succeed without a widget
+	int rc;
+
+	if ((rc = gp_camera_get_single_config(cam, name, &widget, NULL)) < GP_OK)
+		return rc;
+	if ((rc = gp_widget_set_value(widget, value)) >= GP_OK)
+		rc = gp_camera_set_single_config(cam, name, widget, NULL);
+	gp_widget_free(widget);
+	return rc;
+}
+
+static int stop_live_view(Camera *cam) {
+	int off = 0;
+
+	return set_config(cam, "viewfinder", &off);
+}
 */
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/jlegate/coinbench/internal/camera"
 )
@@ -41,6 +62,9 @@ type driver struct {
 	cam   *C.Camera // nil once closed
 	model string
 	port  string // of the camera that connect() chose, such as usb:001,011
+	// live is whether live view may be on. The camera can't be asked: its
+	// viewfinder setting still reads 1 after a stop.
+	live bool
 }
 
 // Open connects to the camera on USB. There has to be exactly one. If gvfs has
@@ -139,16 +163,50 @@ func (d *driver) Model() (string, error) {
 }
 
 func (d *driver) LiveViewFrame() ([]byte, error) {
+	const doing = "get a live view frame"
 	if d.cam == nil {
 		return nil, camera.ErrClosed
 	}
-	return nil, errors.New("live view is not supported yet")
+	var file *C.CameraFile
+	if err := gpError(doing, int(C.gp_file_new(&file))); err != nil {
+		return nil, err
+	}
+	defer C.gp_file_unref(file)
+
+	// Even a failed call can leave live view on.
+	d.live = true
+	if err := gpError(doing, int(C.gp_camera_capture_preview(d.cam, file, nil))); err != nil {
+		return nil, err
+	}
+	// data belongs to file.
+	var data *C.char
+	var size C.ulong
+	if err := gpError(doing, int(C.gp_file_get_data_and_size(file, &data, &size))); err != nil {
+		return nil, err
+	}
+	return checkJPEG(C.GoBytes(unsafe.Pointer(data), C.int(size)))
+}
+
+// checkJPEG returns frame if it starts like a JPEG. In movie mode the camera
+// may send something else.
+func checkJPEG(frame []byte) ([]byte, error) {
+	if !bytes.HasPrefix(frame, []byte{0xff, 0xd8}) {
+		return nil, errors.New("get a live view frame: the camera did not send a JPEG")
+	}
+	return frame, nil
 }
 
 func (d *driver) StopLiveView() error {
 	if d.cam == nil {
 		return camera.ErrClosed
 	}
+	if !d.live {
+		return nil
+	}
+	if err := gpError("stop live view", int(C.stop_live_view(d.cam))); err != nil {
+		return err
+	}
+	d.live = false
 	return nil
 }
 
@@ -156,9 +214,11 @@ func (d *driver) Close() error {
 	if d.cam == nil {
 		return nil
 	}
+	// Closing alone may leave the mirror up.
+	stopErr := d.StopLiveView()
 	rc := C.gp_camera_unref(d.cam)
 	d.cam = nil
-	return gpError("close the camera", int(rc))
+	return errors.Join(stopErr, gpError("close the camera", int(rc)))
 }
 
 type entry struct {
