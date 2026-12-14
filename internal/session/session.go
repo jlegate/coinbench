@@ -51,7 +51,7 @@ type command struct {
 }
 
 // New starts a session that opens the camera itself. Close() waits for open(),
-// so open() has to return within a few seconds.
+// however long that takes.
 func New(open func() (camera.Camera, error)) *Session {
 	s := &Session{
 		open:     open,

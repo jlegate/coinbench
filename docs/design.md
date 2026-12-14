@@ -1,6 +1,7 @@
 # coinbench design
 
-Status: proposed. Nothing is built yet.
+Status: in progress. Live view works. The rest, such as reconnecting to the camera, is
+still planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -41,6 +42,7 @@ planned.
 
 - Point the camera straight down from a copy stand.
 - Set the mode dial to M and the lens to MF. The computer can't change either one.
+- Set "Auto power off" to "Off" in the camera's menu.
 - Use a continuous light, and don't move it during a session. You can tilt it to bring
   out the relief, so one side of the frame may be brighter than the other.
 - Put the coin on a plain, light background. Raise the coin if you can, so its shadow
@@ -122,6 +124,8 @@ These affect the design:
   The camera reports its focus mode as `Manual` on MF, so coinbench checks and warns.
 - The orientation tag in the RAW file can be wrong when the camera points straight
   down. coinbench ignores it.
+- When a program was killed during live view, the camera stopped answering until its
+  battery came out. So Ctrl-C always turns live view off and closes the camera first.
 - coinbench downloads photos from the camera's memory. The camera doesn't write them
   to its card.
 

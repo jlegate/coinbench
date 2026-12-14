@@ -2,8 +2,8 @@
 
 Consistent, color-accurate coin photos from a copy stand and a DSLR.
 
-> **Status:** early planning. Nothing here works yet; this describes where the
-> project is headed.
+> **Status:** early. So far it shows the camera's live view in a browser, see
+> [Running it](#running-it). Everything else on this page is still planned.
 
 Photographing one coin well is hard. Photographing hundreds so that they all
 match is harder: the light drifts, white balance wanders, and every shiny or
@@ -34,6 +34,30 @@ serve a web interface to your own browser. No cloud service and no account.
 
 The first target is the Canon EOS Rebel T3i (EOS 600D) on Linux. Windows, macOS
 and other cameras may follow.
+
+## Running it
+
+Set the camera's mode dial to M and the lens to MF, and set "Auto power off" to "Off" in
+its menu. Plug it in over USB and switch it on. If you're copying photos off the card, let
+it finish before you start coinbench.
+
+You need Linux and Go 1.27 or newer. On Ubuntu:
+
+    sudo apt install git gcc pkg-config libgphoto2-dev
+    git clone https://github.com/jlegate/coinbench
+    cd coinbench
+    go build ./cmd/coinbench
+    ./coinbench
+
+Open the address it prints. The page shows live view, or says why it can't. `-port`
+changes the port from 8080, and `-fake` runs without a camera. Stop coinbench with Ctrl-C,
+which turns live view off. Don't kill it while live view is on: the camera can stop
+answering until you switch it off and take the battery out.
+
+coinbench connects to the camera once, when it starts. If the page still says `No camera`
+after a few seconds, stop coinbench and start it again. Right after you plug the camera
+in, the page can say that the camera is in use by another program. Start coinbench again
+then too.
 
 ## License
 

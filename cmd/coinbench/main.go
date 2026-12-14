@@ -1,3 +1,81 @@
+// Command coinbench drives the camera and serves the page that shows it.
 package main
 
-func main() {}
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/camera/gphoto"
+	"github.com/jlegate/coinbench/internal/session"
+	"github.com/jlegate/coinbench/internal/web"
+)
+
+// A T3i that loses coinbench during live view can stop answering until its
+// battery is taken out. So the camera gets this long to close before a second
+// Ctrl-C can end the program.
+const closeGrace = 5 * time.Second
+
+func main() {
+	os.Exit(run(os.Args[1:], gphoto.Open))
+}
+
+// run is the whole command and returns its exit code. open() opens the real
+// camera. The tests pass their own.
+func run(args []string, open func() (camera.Camera, error)) int {
+	// A write to a closed pipe, as in "coinbench 2>&1 | head -1", would end
+	// the program otherwise.
+	signal.Ignore(syscall.SIGPIPE)
+
+	flags := flag.NewFlagSet("coinbench", flag.ExitOnError)
+	port := flags.Int("port", 8080, "port on 127.0.0.1 to serve the page on")
+	fake := flags.Bool("fake", false, "run without a camera, on generated pictures")
+	flags.Parse(args)
+	if flags.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "coinbench: unexpected argument %q\n", flags.Arg(0))
+		flags.Usage()
+		return 2
+	}
+	if *fake {
+		open = func() (camera.Camera, error) {
+			return camera.NewFake(), nil
+		}
+	}
+
+	// Before the camera, so a busy port doesn't touch it.
+	ln, err := web.Listen(*port)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "coinbench:", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	fmt.Fprintf(os.Stderr, "coinbench is at http://%s/\n", ln.Addr())
+	sess := session.New(open)
+
+	// Serve() can take a few seconds to return after Ctrl-C.
+	closing := sync.OnceFunc(func() {
+		fmt.Fprintln(os.Stderr, "coinbench: closing the camera")
+	})
+	context.AfterFunc(ctx, closing)
+	err = web.New(sess).Serve(ctx, ln)
+	closing()
+
+	// Close() waits for the camera. Until stop(), more signals do nothing.
+	giveUp := time.AfterFunc(closeGrace, func() {
+		stop()
+		fmt.Fprintln(os.Stderr, "coinbench: the camera does not answer, press Ctrl-C again to quit without closing it")
+	})
+	sess.Close()
+	giveUp.Stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "coinbench:", err)
+		return 1
+	}
+	return 0
+}
