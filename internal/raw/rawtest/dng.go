@@ -24,6 +24,7 @@ type Photo struct {
 	Coin          [3]float64 // a disc in the middle, half the height across
 	Clipped       bool       // an 8 by 8 clipped square in the top left corner
 	Rotated       bool       // tag the file as rotated 90 degrees
+	Swapped       bool       // the camera's green is sRGB's blue, and its blue is green
 }
 
 // Raw returns the sensor value at x, y in the frame. The pattern is RGGB.
@@ -65,6 +66,18 @@ func (p Photo) DNG() []byte {
 		orientation = 6
 	}
 
+	// ColorMatrix1: XYZ to sRGB, so the camera's colors are sRGB.
+	matrix := []int32{
+		32406, 10000, -15372, 10000, -4986, 10000,
+		-9689, 10000, 18758, 10000, 415, 10000,
+		557, 10000, -2040, 10000, 10570, 10000,
+	}
+	if p.Swapped {
+		for i := range 6 {
+			matrix[6+i], matrix[12+i] = matrix[12+i], matrix[6+i]
+		}
+	}
+
 	// TIFF wants the tags in rising order.
 	tags := []struct {
 		id, fieldType uint16
@@ -92,12 +105,7 @@ func (p Photo) DNG() []byte {
 		{50708, typeASCII, 15, []byte("coinbench test\x00")}, // UniqueCameraModel
 		{50714, typeLong, 1, uint32(Black)},                  // BlackLevel
 		{50717, typeLong, 1, uint32(White)},                  // WhiteLevel
-		// ColorMatrix1: XYZ to sRGB, so the camera's colors are sRGB.
-		{50721, typeSRational, 9, []int32{
-			32406, 10000, -15372, 10000, -4986, 10000,
-			-9689, 10000, 18758, 10000, 415, 10000,
-			557, 10000, -2040, 10000, 10570, 10000,
-		}},
+		{50721, typeSRational, 9, matrix},
 		{50728, typeRational, 3, []uint32{1, 1, 1, 1, 1, 1}}, // AsShotNeutral
 		{50778, typeShort, 1, uint16(21)},                    // CalibrationIlluminant1: D65
 		// ActiveArea: top, left, bottom, right
