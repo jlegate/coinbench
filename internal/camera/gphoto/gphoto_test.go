@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/jpeg"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -415,4 +416,34 @@ func openFiles(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return len(files)
+}
+
+func TestModelWhenTheCameraIsGone(t *testing.T) {
+	d := unopened(t)
+	defer d.Close()
+	d.model = "Canon EOS 600D"
+	d.device = filepath.Join(t.TempDir(), "011")
+	if err := os.WriteFile(d.device, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if model, err := d.Model(); model != d.model || err != nil {
+		t.Errorf("with its device file: got %q, %v", model, err)
+	}
+
+	// A path below a file can't be read, which says nothing about the camera.
+	file := d.device
+	d.device = filepath.Join(file, "011")
+	if model, err := d.Model(); model != d.model || err != nil {
+		t.Errorf("with a device file that can't be read: got %q, %v", model, err)
+	}
+
+	d.device = file
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	model, err := d.Model()
+	onlyError(t, err, camera.ErrDisconnected)
+	if model != "" {
+		t.Errorf("got the model %q and an error", model)
+	}
 }

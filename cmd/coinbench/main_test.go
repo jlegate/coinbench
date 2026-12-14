@@ -28,8 +28,20 @@ const patience = 10 * time.Second
 
 var opens = map[string]func() (camera.Camera, error){
 	"none": func() (camera.Camera, error) {
-		fmt.Fprintln(os.Stderr, "test: no camera")
+		// Only the first time, as the session keeps trying.
+		if tries++; tries == 1 {
+			fmt.Fprintln(os.Stderr, "test: no camera")
+		}
 		return nil, camera.ErrNoCamera
+	},
+	// A camera that is switched on after the first try.
+	"later": func() (camera.Camera, error) {
+		if tries++; tries == 1 {
+			fmt.Fprintln(os.Stderr, "test: no camera")
+			return nil, camera.ErrNoCamera
+		}
+		fmt.Fprintln(os.Stderr, "test: camera opened")
+		return loud{camera.NewFake()}, nil
 	},
 	"loud": func() (camera.Camera, error) {
 		fmt.Fprintln(os.Stderr, "test: camera opened")
@@ -44,6 +56,9 @@ var opens = map[string]func() (camera.Camera, error){
 		return nil, camera.ErrNoCamera
 	},
 }
+
+// Only the session's goroutine calls an open.
+var tries int
 
 // loud is a fake camera that says when it is closed.
 type loud struct {
@@ -409,6 +424,29 @@ func TestStopSaysSoAtOnce(t *testing.T) {
 	}
 	if lines, end := c.end(t); end != "exit status 0" || len(lines) != 0 {
 		t.Errorf("ended with %q after printing %q", end, lines)
+	}
+}
+
+func TestCameraComesLater(t *testing.T) {
+	c := start(t, "later", "-port", "0")
+	url := c.url(t)
+	if line := c.line(t); line != "test: no camera" {
+		t.Fatalf("printed %q, want no camera", line)
+	}
+	if line := c.line(t); line != "test: camera opened" {
+		t.Fatalf("printed %q, want the camera opened", line)
+	}
+	waitStatus(t, url, `{"camera":{"connected":true,"model":"Fake camera"}}`)
+	watch(t, url)
+
+	c.signal(t, syscall.SIGINT)
+	lines, end := c.end(t)
+	if end != "exit status 0" {
+		t.Errorf("ended with %q, want exit status 0", end)
+	}
+	want := []string{"coinbench: closing the camera", "test: camera closed"}
+	if fmt.Sprint(lines) != fmt.Sprint(want) {
+		t.Errorf("printed %q, want %q", lines, want)
 	}
 }
 

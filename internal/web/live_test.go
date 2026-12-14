@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jlegate/coinbench/internal/camera"
@@ -19,7 +20,12 @@ import (
 // openStream returns once the headers are there.
 func openStream(t *testing.T, ctx context.Context, ts *testServer) *http.Response {
 	t.Helper()
-	url := fmt.Sprintf("http://127.0.0.1:%d/live.mjpg", ts.port)
+	return openStreamAt(t, ctx, ts, "/live.mjpg")
+}
+
+func openStreamAt(t *testing.T, ctx context.Context, ts *testServer, path string) *http.Response {
+	t.Helper()
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", ts.port, path)
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -162,10 +168,98 @@ func TestLiveEndsWhenTheCameraGoesAway(t *testing.T) {
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 		t.Errorf("the stream didn't end cleanly: %v", err)
 	}
-	_, body := ts.do(t, "GET", "/api/status", nil)
-	if want := `{"camera":{"connected":false,"error":"camera disconnected"}}`; strings.TrimSpace(body) != want {
-		t.Errorf("got %s, want %s", body, want)
+	// It has looked for the camera again after half a second.
+	ts.waitStatus(t, "", `{"camera":{"connected":false,"error":"no camera found"}}`)
+}
+
+func TestLiveAfterReconnecting(t *testing.T) {
+	first, second := camera.NewFake(), camera.NewFake()
+	ts := startServer(t, cameras(first, second))
+	ts.waitStatus(t, "", connected)
+	resp := openStreamAt(t, t.Context(), ts, "/live.mjpg?id=one")
+	readFrame(t, partReader(t, resp))
+	ts.waitStatus(t, "?stream=one", streaming)
+
+	first.Disconnect()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Errorf("the stream didn't end cleanly: %v", err)
 	}
+	// Connected again, but the page's stream is gone.
+	ts.waitStatus(t, "?stream=one", connected)
+	if second.LiveView() {
+		t.Error("live view is on with no stream open")
+	}
+	readFrame(t, partReader(t, openStreamAt(t, t.Context(), ts, "/live.mjpg?id=two")))
+	ts.waitStatus(t, "?stream=two", streaming)
+	ts.waitStatus(t, "?stream=one", connected)
+}
+
+func TestStatusNamesTheStream(t *testing.T) {
+	ts := startConnected(t, camera.NewFake())
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	readFrame(t, partReader(t, openStreamAt(t, ctx, ts, "/live.mjpg?id=mine")))
+	readFrame(t, partReader(t, openStream(t, t.Context(), ts)))
+
+	ts.waitStatus(t, "?stream=mine", streaming)
+	for _, query := range []string{"", "?stream=", "?stream=other", "?stream=min", "?id=mine"} {
+		if _, body := ts.do(t, "GET", "/api/status"+query, nil); strings.TrimSpace(body) != connected {
+			t.Errorf("status%s: got %s, want %s", query, body, connected)
+		}
+	}
+	leave()
+	ts.waitStatus(t, "?stream=mine", connected)
+}
+
+// bigCamera sends frames that fill the connection quickly when nobody reads.
+type bigCamera struct {
+	*camera.Fake
+}
+
+func (c bigCamera) LiveViewFrame() ([]byte, error) {
+	if _, err := c.Fake.LiveViewFrame(); err != nil {
+		return nil, err
+	}
+	return make([]byte, 1<<20), nil
+}
+
+func TestLiveStopsWhenTheBrowserStopsReading(t *testing.T) {
+	fake := camera.NewFake()
+	ts := startConnected(t, bigCamera{fake})
+	// Its timeout would end the streams before the server does.
+	ts.client.Timeout = 0
+	asleep := partReader(t, openStreamAt(t, t.Context(), ts, "/live.mjpg?id=asleep"))
+	readFrame(t, asleep)
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	awake := partReader(t, openStreamAt(t, ctx, ts, "/live.mjpg?id=awake"))
+	var frames atomic.Int32
+	go func() {
+		for {
+			part, err := awake.NextPart()
+			if err != nil {
+				return
+			}
+			if _, err := io.Copy(io.Discard, part); err != nil {
+				return
+			}
+			frames.Add(1)
+		}
+	}()
+
+	// Nobody reads the first stream now, but its connection stays open.
+	ts.waitStatus(t, "?stream=asleep", connected)
+	before := frames.Load()
+	waitFor(t, "more frames for the browser that reads", func() bool {
+		return frames.Load() >= before+5
+	})
+	ts.waitStatus(t, "?stream=awake", streaming)
+
+	leave()
+	waitFor(t, "live view to stop", func() bool {
+		return !fake.LiveView()
+	})
+	ts.shutDown(t)
 }
 
 func TestShutdownDuringLive(t *testing.T) {
