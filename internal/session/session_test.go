@@ -23,7 +23,7 @@ type recorder struct {
 	busy     atomic.Bool
 	overlaps atomic.Int32
 	frames   atomic.Int32 // asked for, whether or not they failed
-	failStop atomic.Bool  // fails the next StopLiveView
+	failStop atomic.Bool  // fails the next StopLiveView()
 }
 
 func newRecorder() *recorder {
@@ -379,7 +379,7 @@ func TestDoWithEndedContext(t *testing.T) {
 		s := start(t, newRecorder())
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		// Do sends the command anyway about half the time.
+		// Do() sends the command anyway about half the time.
 		for range 100 {
 			synctest.Wait()
 			err := s.Do(ctx, func(camera.Camera) error {
