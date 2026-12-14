@@ -137,6 +137,8 @@ other program. If the camera is busy, coinbench:
 Once coinbench has the camera, gvfs can't take it back. coinbench repeats these steps
 each time it reconnects.
 
+With more than one camera on USB, coinbench stops and names them.
+
 ### Session
 
 libgphoto2 handles one operation at a time per camera. One goroutine owns the
