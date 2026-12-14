@@ -34,7 +34,7 @@ type Session struct {
 	closeOnce sync.Once
 	done      chan struct{}
 
-	// Only run and what it calls use these two.
+	// Only run() and what it calls use these two.
 	cam  camera.Camera
 	live bool
 
@@ -50,8 +50,8 @@ type command struct {
 	result chan error
 }
 
-// New starts a session that opens the camera itself. Close waits for open, so
-// open has to return within a few seconds.
+// New starts a session that opens the camera itself. Close() waits for open(),
+// so open() has to return within a few seconds.
 func New(open func() (camera.Camera, error)) *Session {
 	s := &Session{
 		open:     open,
@@ -80,9 +80,9 @@ func (s *Session) Status() Status {
 	return s.status
 }
 
-// Do runs fn with the camera, between live view frames, and returns its error.
-// If ctx ends before fn starts, fn never runs. Once it has started, Do waits
-// for it. fn must not call Do or Close, or turn live view on.
+// Do runs fn() with the camera, between live view frames, and returns its error.
+// If ctx ends before fn() starts, fn() never runs. Once it has started, Do()
+// waits for it. fn() must not call Do() or Close(), or turn live view on.
 func (s *Session) Do(ctx context.Context, fn func(camera.Camera) error) error {
 	cmd := command{
 		ctx:    ctx,
@@ -196,7 +196,7 @@ func (s *Session) connect() {
 }
 
 func (s *Session) exec(cmd command) {
-	// Do can send the command although ctx has ended.
+	// Do() can send the command although ctx has ended.
 	if err := cmd.ctx.Err(); err != nil {
 		cmd.result <- err
 		return

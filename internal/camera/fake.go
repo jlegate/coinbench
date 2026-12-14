@@ -36,14 +36,14 @@ func NewFake() *Fake {
 	return &Fake{}
 }
 
-// Fail makes every call but Close return err, until Fail(nil).
+// Fail makes every call but Close() return err, until Fail(nil).
 func (f *Fake) Fail(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.err = err
 }
 
-// Disconnect makes every call but Close return ErrDisconnected, for good.
+// Disconnect makes every call but Close() return ErrDisconnected, for good.
 func (f *Fake) Disconnect() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
