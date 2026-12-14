@@ -325,7 +325,7 @@ The background gets lighter or darker with it, but its color doesn't change. Wit
 
 | Adjustment | Background |
 |---|---|
-| 0 | 231 |
+| 0 | 232 |
 | -1 stop | 170 |
 | -2 stops | 124 |
 | -3 stops | 89 |
