@@ -29,6 +29,7 @@ static int open_camera(Camera *cam, CameraList *found, int i) {
 import "C"
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -39,19 +40,47 @@ import (
 type driver struct {
 	cam   *C.Camera // nil once closed
 	model string
+	port  string // of the camera that connect() chose, such as usb:001,011
 }
 
-// Open connects to the camera on USB. There has to be exactly one.
+// Open connects to the camera on USB. There has to be exactly one. If gvfs has
+// mounted it, Open() unmounts it first.
 func Open() (camera.Camera, error) {
+	return openFreed(openOnce, func(port string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), gioTimeout)
+		defer cancel()
+		return unmount(ctx, port)
+	})
+}
+
+// openFreed opens the camera. If it is busy, it calls free() with the camera's
+// port and then tries once more.
+func openFreed(open func() (camera.Camera, string, error), free func(port string) error) (camera.Camera, error) {
+	cam, port, err := open()
+	if !errors.Is(err, camera.ErrBusy) {
+		return cam, err
+	}
+	if err := free(port); err != nil {
+		return nil, fmt.Errorf("%w: %v", camera.ErrBusy, err)
+	}
+	cam, _, err = open()
+	if err != nil {
+		return nil, fmt.Errorf("after unmounting it from gvfs: %w", err)
+	}
+	return cam, nil
+}
+
+// openOnce also returns the port of the camera, if it found one.
+func openOnce() (camera.Camera, string, error) {
 	d, err := newDriver()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := d.connect(); err != nil {
 		_ = d.Close()
-		return nil, err
+		return nil, d.port, err
 	}
-	return d, nil
+	return d, d.port, nil
 }
 
 func newDriver() (*driver, error) {
@@ -94,6 +123,7 @@ func (d *driver) connect() error {
 	if err != nil {
 		return err
 	}
+	d.port = found[i].port
 	if err := gpError("open the camera", int(C.open_camera(d.cam, list, C.int(i)))); err != nil {
 		return err
 	}

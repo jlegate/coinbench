@@ -135,7 +135,7 @@ func TestClose(t *testing.T) {
 }
 
 // TestOpen needs a T3i on USB, or none. Set COINBENCH_CAMERA to what to expect:
-// open, none or busy.
+// open, none or busy. Busy means that Open() can't take it back from gvfs either.
 func TestOpen(t *testing.T) {
 	expect := os.Getenv("COINBENCH_CAMERA")
 	switch expect {
@@ -163,6 +163,9 @@ func TestOpen(t *testing.T) {
 			onlyError(t, err, camera.ErrNoCamera)
 		case "busy":
 			onlyError(t, err, camera.ErrBusy)
+			if round == 0 {
+				t.Log(err)
+			}
 		}
 		if err != nil && cam != nil {
 			t.Error("Open returned a camera and an error")

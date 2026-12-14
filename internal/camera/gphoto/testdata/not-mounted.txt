@@ -1,0 +1,10 @@
+Volume(0): Canon Digital Camera
+  Type: GProxyVolume (GProxyVolumeMonitorGPhoto2)
+  ids:
+   unix-device: '/dev/bus/usb/001/011'
+  activation_root=gphoto2://Canon_Inc._Canon_Digital_Camera/
+  themed icons:  [camera-photo]
+  symbolic themed icons:  [camera-photo-symbolic]  [camera-symbolic]  [camera-photo]  [camera]
+  can_mount=1
+  can_eject=0
+  should_automount=1

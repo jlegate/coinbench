@@ -47,6 +47,7 @@ planned.
   is soft.
 - Leave some bare background visible in every photo.
 - Have a grey card ready for each new setup.
+- If you're copying photos off the card, let it finish before you start coinbench.
 
 ## Overview
 
@@ -130,9 +131,12 @@ Linux desktops that use gvfs mount a camera when you plug it in. That blocks eve
 other program. If the camera is busy, coinbench:
 
 1. Looks for a gvfs mount of this camera.
-2. Unmounts it with `gio mount -u`. It never forces the unmount, so it doesn't
-   interrupt anyone copying files off the card.
+2. Unmounts it with `gio mount -u`. It never forces the unmount, so the photo being
+   copied always finishes. Rarely, when you copy several, the unmount can land between
+   two of them and stop the rest.
 3. Tries to connect once more.
+
+If gvfs refuses, or if some other program has the camera, the page says so.
 
 Once coinbench has the camera, gvfs can't take it back. coinbench repeats these steps
 each time it reconnects.
