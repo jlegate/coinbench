@@ -83,6 +83,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("GET /api/settings", s.settings)
 	mux.HandleFunc("PUT /api/settings", s.changeSetting)
+	mux.HandleFunc("GET /api/magnification", s.magnification)
+	mux.HandleFunc("PUT /api/magnification", s.magnify)
 	mux.HandleFunc("GET /live.mjpg", s.live)
 	return mux
 }

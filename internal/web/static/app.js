@@ -11,6 +11,12 @@ const exposure = document.getElementById("exposure");
 const exposureNote = document.getElementById("exposure-note");
 const selects = exposure.querySelectorAll("select");
 const nudges = exposure.querySelectorAll("button");
+const frame = document.getElementById("frame");
+const magnify = document.getElementById("magnify");
+const levels = document.getElementById("levels");
+const cantMagnify = document.getElementById("cant-magnify");
+const magnifyHint = document.getElementById("magnify-hint");
+const magnifyNote = document.getElementById("magnify-note");
 
 // The id of the stream that the picture shows.
 let stream = "";
@@ -25,6 +31,16 @@ let settings;
 const sendDelay = 250;
 // When each dropdown's change not sent yet is due.
 const waiting = new Map();
+// What live view shows and how far the camera magnifies, from the camera.
+let view;
+// Counts the views asked for. What the camera said before the newest is out of date.
+let moves = 0;
+// The place in the frame that was last asked for, and the part that the
+// camera showed for it.
+let middle = { x: 0.5, y: 0.5 };
+let middlePart = { x: 0, y: 0, w: 1, h: 1 };
+// Whether the page shows the picture at twice its size.
+let enlarged = false;
 
 async function readStatus() {
   const response = await fetch(`/api/status?stream=${stream}`);
@@ -47,9 +63,12 @@ function showLive() {
   live.hidden = false;
 }
 
+// The picture shows again at its own size, not enlarged.
 function hideLive() {
   live.hidden = true;
   live.removeAttribute("src");
+  enlarged = false;
+  live.style.transform = "";
 }
 
 function showSetting(select, { value, choices }) {
@@ -151,6 +170,108 @@ async function sendSetting(select) {
   showNudges();
 }
 
+function clamp(value, low, high) {
+  return Math.min(Math.max(value, low), high);
+}
+
+// shownPart returns the part of the frame that the picture's box shows. An
+// enlarged picture shows half of the camera's part each way, around the middle
+// where the part allows it.
+function shownPart() {
+  const { part } = view;
+  if (!enlarged) {
+    return part;
+  }
+  const w = part.w / 2;
+  const h = part.h / 2;
+  return {
+    x: clamp(middle.x - w / 2, part.x, part.x + w),
+    y: clamp(middle.y - h / 2, part.y, part.y + h),
+    w,
+    h,
+  };
+}
+
+// showView takes what the camera said.
+function showView(said) {
+  view = said;
+  const { zoom, part, choices } = view;
+  // The last level is the camera's highest, enlarged by the page.
+  const highest = choices.at(-1);
+  const wanted = highest > 1 ? [...choices, 2 * highest] : [];
+  enlarged &&= zoom === highest && wanted.length > 0;
+  // A magnified part that this page didn't get for its place: another page
+  // has moved the view. The height goes with the width.
+  if (zoom !== 1 && (part.x !== middlePart.x || part.y !== middlePart.y || part.w !== middlePart.w)) {
+    middle = { x: part.x + part.w / 2, y: part.y + part.h / 2 };
+    middlePart = part;
+  }
+
+  const made = Array.from(levels.children, (button) => Number(button.value));
+  // A button keeps the focus unless the levels have changed.
+  if (wanted.join() !== made.join()) {
+    levels.replaceChildren(
+      ...wanted.map((level) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.value = level;
+        button.textContent = `${level}x`;
+        button.setAttribute("aria-label", `${level} times`);
+        return button;
+      }),
+    );
+  }
+  for (const button of levels.children) {
+    button.setAttribute("aria-pressed", Number(button.value) === (enlarged ? 2 * zoom : zoom));
+  }
+  cantMagnify.hidden = wanted.length > 0;
+  magnifyHint.hidden = wanted.length === 0;
+  magnify.hidden = false;
+
+  frame.classList.toggle("can-magnify", wanted.length > 0 && zoom === 1);
+  frame.classList.toggle("magnified", zoom !== 1);
+  const shown = shownPart();
+  live.style.transform = enlarged ? "scale(2)" : "";
+  // Twice as large around this point, the picture fills its box with the shown part.
+  live.style.transformOrigin = `${((shown.x - part.x) / shown.w) * 100}% ${((shown.y - part.y) / shown.h) * 100}%`;
+}
+
+async function readView() {
+  const asked = moves;
+  const response = await fetch("/api/magnification");
+  const body = await response.json();
+  // A busy camera says nothing about its view. The page stays as it is.
+  if (asked !== moves || !response.ok) {
+    return;
+  }
+  showView(body);
+}
+
+// magnifyAt asks the camera for zoom with the place at in the middle.
+async function magnifyAt(zoom, at, enlarge) {
+  const asked = ++moves;
+  magnifyNote.textContent = "";
+  const response = await fetch("/api/magnification", {
+    method: "PUT",
+    body: JSON.stringify({ zoom, x: at.x, y: at.y }),
+  });
+  const body = await response.json();
+  // A newer one gets its own answer.
+  if (asked !== moves) {
+    return;
+  }
+  // A read that the camera ran before this move is dropped too.
+  moves++;
+  if (!response.ok) {
+    magnifyNote.textContent = `Not changed: ${body.error}`;
+    return;
+  }
+  middle = at;
+  middlePart = body.part;
+  enlarged = enlarge;
+  showView(body);
+}
+
 async function update() {
   if (Date.now() - lastInput >= idleLimit) {
     paused.hidden = false;
@@ -166,14 +287,16 @@ async function update() {
     }
     // A paused page leaves the camera alone. readSettings() shows the controls.
     if (status.camera.connected && paused.hidden) {
-      await readSettings();
+      await Promise.all([readSettings(), readView()]);
     } else {
       exposure.hidden = true;
+      magnify.hidden = true;
     }
   } catch {
     camera.textContent = "coinbench is not running";
     hideLive();
     exposure.hidden = true;
+    magnify.hidden = true;
   }
   setTimeout(update, 1000);
 }
@@ -196,6 +319,33 @@ for (const button of nudges) {
     changeSetting(select);
   });
 }
+
+levels.addEventListener("click", (event) => {
+  if (event.target === levels) {
+    return;
+  }
+  const level = Number(event.target.value);
+  const enlarge = level > view.choices.at(-1);
+  magnifyAt(enlarge ? level / 2 : level, middle, enlarge);
+});
+
+// A click puts that place in the middle, magnified.
+frame.addEventListener("click", (event) => {
+  // The second click of a double click would count from the new part.
+  if (event.detail > 1) {
+    return;
+  }
+  if (magnify.hidden || view.choices.length < 2) {
+    return;
+  }
+  const box = frame.getBoundingClientRect();
+  const shown = shownPart();
+  const at = {
+    x: clamp(shown.x + ((event.clientX - box.left) / box.width) * shown.w, 0, 1),
+    y: clamp(shown.y + ((event.clientY - box.top) / box.height) * shown.h, 0, 1),
+  };
+  magnifyAt(view.zoom === 1 ? view.choices[1] : view.zoom, at, enlarged);
+});
 
 // Pointer events come from a mouse and from a touch screen. A screen reader
 // can change a dropdown or press a button without either.
