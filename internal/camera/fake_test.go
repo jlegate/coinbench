@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/jlegate/coinbench/internal/raw"
 )
 
 func readFrame(t *testing.T, f *Fake) []byte {
@@ -77,6 +79,13 @@ func wantErrors(t *testing.T, f *Fake, want error) {
 	}
 	if err := f.SetMagnification(1, 0, 0); !errors.Is(err, want) {
 		t.Errorf("SetMagnification: got %v, want %v", err, want)
+	}
+	photo, err := f.TakePhoto()
+	if !errors.Is(err, want) {
+		t.Errorf("TakePhoto: got %v, want %v", err, want)
+	}
+	if want != nil && (photo.Data != nil || photo.Ext != "") {
+		t.Errorf("TakePhoto: got the photo %q and an error", photo.Ext)
 	}
 }
 
@@ -162,6 +171,45 @@ func TestFakeLiveView(t *testing.T) {
 	})
 }
 
+func TestFakePhoto(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := NewFake()
+		first, err := f.TakePhoto()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.Ext != "dng" || first.AF {
+			t.Errorf("got a %q with AF %v, want a dng without", first.Ext, first.AF)
+		}
+		img, err := raw.Decode(first.Data)
+		if err != nil {
+			t.Fatalf("the photo is not a RAW file: %v", err)
+		}
+		img.Close()
+		if f.LiveView() {
+			t.Error("the photo turned live view on")
+		}
+
+		// The caller owns the photo.
+		want := bytes.Clone(first.Data)
+		clear(first.Data)
+		readFrame(t, f)
+		if err := f.SetMagnification(5, 0.3, 0.6); err != nil {
+			t.Fatal(err)
+		}
+		second, err := f.TakePhoto()
+		if err != nil || !bytes.Equal(second.Data, want) || second.Ext != "dng" || second.AF {
+			t.Errorf("during live view: got %d bytes of %q with AF %v, %v", len(second.Data), second.Ext, second.AF, err)
+		}
+		if !f.LiveView() {
+			t.Error("the photo turned live view off")
+		}
+		if zoom, part := f.Magnification(); zoom != 5 || !near(part, Part{0.2, 0.5, 0.2, 0.2}) {
+			t.Errorf("after the photo live view shows %v, %v, not what it showed before", zoom, part)
+		}
+	})
+}
+
 // Each goroutine calls a single method. One that called two could hide a
 // missing lock in the first behind the lock in the second.
 func TestFakeConcurrentUse(t *testing.T) {
@@ -188,6 +236,7 @@ func TestFakeConcurrentUse(t *testing.T) {
 	loop(func() { f.SetSetting(Shutter, "1/60") })
 	loop(func() { f.SetMagnification(5, 0.5, 0.5) })
 	loop(func() { f.Magnification() })
+	loop(func() { f.TakePhoto() })
 	for range 3 {
 		readFrame(t, f)
 	}
