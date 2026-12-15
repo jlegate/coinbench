@@ -254,7 +254,7 @@ func TestChangeWhileTheCameraIsBusy(t *testing.T) {
 				began := time.Now()
 				answer := httptest.NewRecorder()
 				request := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
-				New(sess).routes().ServeHTTP(answer, request)
+				New(sess, t.TempDir()).routes().ServeHTTP(answer, request)
 				if answer.Code != tt.wantCode || answer.Body.String() != tt.wantBody {
 					t.Errorf("got %d %s, want %d %s", answer.Code, answer.Body, tt.wantCode, tt.wantBody)
 				}

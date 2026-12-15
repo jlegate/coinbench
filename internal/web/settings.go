@@ -24,6 +24,9 @@ var settingNames = []camera.Setting{camera.ISO, camera.Shutter, camera.Aperture}
 type setting struct {
 	Value   string   `json:"value"`
 	Choices []string `json:"choices"`
+	// Slow is the shutter's choices that are slower than
+	// camera.SlowestShutter. Only the shutter has it.
+	Slow []string `json:"slow,omitempty"`
 }
 
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +52,24 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errorCode(err), err)
 		return
 	}
+	shutter := all[camera.Shutter]
+	shutter.Slow = slowShutters(shutter.Choices)
+	all[camera.Shutter] = shutter
 	writeJSON(w, http.StatusOK, all)
+}
+
+// slowShutters returns the choices that are slower than camera.SlowestShutter,
+// in their order. A choice that doesn't read as a time is left out.
+func slowShutters(choices []string) []string {
+	var slow []string
+	for _, name := range choices {
+		seconds, err := camera.ShutterSeconds(name)
+		if err != nil || seconds <= camera.SlowestShutter {
+			continue
+		}
+		slow = append(slow, name)
+	}
+	return slow
 }
 
 func (s *Server) changeSetting(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +23,8 @@ const clientTimeout = 4 * time.Second
 
 type testServer struct {
 	session *session.Session
+	server  *Server
+	dir     string // where photos go
 	port    int
 	client  *http.Client
 	stop    context.CancelFunc
@@ -85,8 +88,15 @@ func startServer(t *testing.T, open func() (camera.Camera, error)) *testServer {
 	return startServerOn(t, 0, open)
 }
 
-// startServerOn takes the port. 0 picks a free one.
+// startServerOn takes the port. 0 picks a free one. Photos go to a folder
+// that isn't there yet.
 func startServerOn(t *testing.T, port int, open func() (camera.Camera, error)) *testServer {
+	t.Helper()
+	return startServerIn(t, port, filepath.Join(t.TempDir(), "photos"), open)
+}
+
+// startServerIn saves photos in dir.
+func startServerIn(t *testing.T, port int, dir string, open func() (camera.Camera, error)) *testServer {
 	t.Helper()
 	sess := newSession(t, open)
 	ln, err := Listen(port)
@@ -96,13 +106,15 @@ func startServerOn(t *testing.T, port int, open func() (camera.Camera, error)) *
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &testServer{
 		session: sess,
+		server:  New(sess, dir),
+		dir:     dir,
 		port:    ln.Addr().(*net.TCPAddr).Port,
 		client:  &http.Client{Transport: &http.Transport{}, Timeout: clientTimeout},
 		stop:    cancel,
 		done:    make(chan error, 1),
 	}
 	go func() {
-		ts.done <- New(sess).Serve(ctx, ln)
+		ts.done <- ts.server.Serve(ctx, ln, time.Minute)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -355,7 +367,7 @@ func TestStopBeforeStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := New(sess).Serve(ctx, ln); err != nil {
+		if err := New(sess, t.TempDir()).Serve(ctx, ln, time.Minute); err != nil {
 			t.Fatalf("Serve: %v", err)
 		}
 		conn, err := net.Dial("tcp", ln.Addr().String())
@@ -375,7 +387,7 @@ func TestServeFails(t *testing.T) {
 	sess := newSession(t, openFails)
 	ctx, cancel := context.WithTimeout(t.Context(), clientTimeout)
 	defer cancel()
-	if err := New(sess).Serve(ctx, ln); err == nil {
+	if err := New(sess, t.TempDir()).Serve(ctx, ln, time.Minute); err == nil {
 		t.Error("Serve on a closed listener returned no error")
 	}
 }

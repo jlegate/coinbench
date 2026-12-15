@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -22,6 +23,10 @@ import (
 // Ctrl-C can end the program.
 const closeGrace = 5 * time.Second
 
+// How long Ctrl-C waits for a photo, or another long job, before the camera
+// is closed. A variable, so the tests can shorten it.
+var jobGrace = 2 * time.Minute
+
 func main() {
 	os.Exit(run(os.Args[1:], gphoto.Open))
 }
@@ -36,9 +41,15 @@ func run(args []string, open func() (camera.Camera, error)) int {
 	flags := flag.NewFlagSet("coinbench", flag.ExitOnError)
 	port := flags.Int("port", 8080, "port on 127.0.0.1 to serve the page on")
 	fake := flags.Bool("fake", false, "run without a camera, on generated pictures")
+	out := flags.String("out", "photos", "folder to save photos in")
 	flags.Parse(args)
 	if flags.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "coinbench: unexpected argument %q\n", flags.Arg(0))
+		flags.Usage()
+		return 2
+	}
+	if *out == "" {
+		fmt.Fprintln(os.Stderr, "coinbench: -out is empty")
 		flags.Usage()
 		return 2
 	}
@@ -46,6 +57,12 @@ func run(args []string, open func() (camera.Camera, error)) int {
 		open = func() (camera.Camera, error) {
 			return camera.NewFake(), nil
 		}
+	}
+
+	folder, err := filepath.Abs(*out)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "coinbench:", err)
+		return 1
 	}
 
 	// Before the camera, so a busy port doesn't touch it.
@@ -57,13 +74,21 @@ func run(args []string, open func() (camera.Camera, error)) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	fmt.Fprintf(os.Stderr, "coinbench is at http://%s/\n", ln.Addr())
 	sess := session.New(open)
+	server := web.New(sess, folder)
 
-	// Serve() can take a few seconds to return after Ctrl-C.
+	// Serve() can take a few seconds to return after Ctrl-C, or up to
+	// jobGrace during a photo.
 	closing := sync.OnceFunc(func() {
+		if server.Running() != "" {
+			fmt.Fprintln(os.Stderr, "coinbench: waiting for the photo, then closing the camera")
+			return
+		}
 		fmt.Fprintln(os.Stderr, "coinbench: closing the camera")
 	})
 	context.AfterFunc(ctx, closing)
-	err = web.New(sess).Serve(ctx, ln)
+	// A long job that runs, such as a photo, ends before Serve() returns, or
+	// jobGrace after Ctrl-C.
+	err = server.Serve(ctx, ln, jobGrace)
 	closing()
 
 	// Close() waits for the camera. Until stop(), more signals do nothing.
@@ -73,6 +98,10 @@ func run(args []string, open func() (camera.Camera, error)) int {
 	})
 	sess.Close()
 	giveUp.Stop()
+	// A job that outlasted jobGrace is done now. A photo's save gets no limit,
+	// but after stop() a Ctrl-C ends the program.
+	stop()
+	server.Wait(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "coinbench:", err)
 		return 1
