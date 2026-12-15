@@ -43,6 +43,9 @@ it finish before you start coinbench. While coinbench runs, it takes the camera 
 each time you plug it in. It also sets the camera to RAW each time, and leaves it on RAW.
 Stop coinbench to copy photos.
 
+Photos go to the computer and never to the card. For that coinbench may change the capture
+target in `~/.gphoto/settings`, which the `gphoto2` command uses too.
+
 You need Linux and Go 1.27 or newer. On Ubuntu:
 
     sudo apt install git g++ pkg-config libgphoto2-dev libraw-dev

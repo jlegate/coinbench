@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/raw"
 )
 
 var (
@@ -188,6 +189,8 @@ func wantClosed(t *testing.T, d *driver) {
 	onlyError(t, err, camera.ErrClosed)
 	onlyError(t, d.SetSetting(camera.ISO, "100"), camera.ErrClosed)
 	onlyError(t, d.SetMagnification(1, 0, 0), camera.ErrClosed)
+	_, err = d.TakePhoto()
+	onlyError(t, err, camera.ErrClosed)
 	wantView(t, d, whole)
 }
 
@@ -241,15 +244,25 @@ var t3iLists = map[string][]string{
 	"aperture":         strings.Fields("4 4.5 5 5.6 6.3 7.1 8 9 10 11 13 14 16 18 20 22"),
 	"imageformat":      {"Large Fine JPEG", "RAW + Large Fine JPEG", "RAW"},
 	"autoexposuremode": {"P", "TV", "AV", "Manual", "Bulb", "Green"},
+	"capturetarget":    {"Internal RAM", "Memory card"},
+	"focusmode":        {"One Shot", "AI Focus", "AI Servo"},
 }
 
-// testCamera stands in for the camera's settings. It starts as the T3i was.
+// testCamera stands in for the camera's settings and for libgphoto2's calls
+// for a photo. It starts as the T3i was, with the lens on MF.
 type testCamera struct {
 	values   map[string]string
 	choices  map[string][]string
 	failRead string // the name whose read fails
 	writeErr error
-	writes   []string
+	writes   []string // and the calls for a photo
+
+	folder      string // where capture() says the photo is
+	name        string
+	photo       []byte
+	size        uint64 // what the camera announced
+	captureErr  error
+	downloadErr error
 }
 
 func newTestCamera() *testCamera {
@@ -260,8 +273,14 @@ func newTestCamera() *testCamera {
 			"aperture":         "8",
 			"imageformat":      "RAW",
 			"autoexposuremode": "Manual",
+			"capturetarget":    "Internal RAM",
+			"focusmode":        "Manual",
 		},
 		choices: maps.Clone(t3iLists),
+		folder:  "/",
+		name:    "capt0000.cr2",
+		photo:   []byte("II*\x00 a photo"),
+		size:    12,
 	}
 }
 
@@ -290,6 +309,26 @@ func (c *testCamera) write(name, value string) error {
 	}
 	c.values[name] = value
 	return nil
+}
+
+func (c *testCamera) capture() (string, string, error) {
+	c.writes = append(c.writes, "capture")
+	if c.captureErr != nil {
+		return "", "", c.captureErr
+	}
+	return c.folder, c.name, nil
+}
+
+func (c *testCamera) download(folder, name string) ([]byte, uint64, error) {
+	c.writes = append(c.writes, "download "+folder+" "+name)
+	if c.downloadErr != nil {
+		return nil, 0, c.downloadErr
+	}
+	return slices.Clone(c.photo), c.size, nil
+}
+
+func (c *testCamera) remove(folder, name string) {
+	c.writes = append(c.writes, "remove "+folder+" "+name)
 }
 
 func TestSetting(t *testing.T) {
@@ -732,6 +771,307 @@ func TestMagnificationWithoutCamera(t *testing.T) {
 	wantView(t, d, whole)
 }
 
+func TestPrepare(t *testing.T) {
+	c := newTestCamera()
+	if af, err := prepare(c.read, c.write); af || err != nil || c.writes != nil {
+		t.Errorf("the T3i on MF: af %v, %v, wrote %q", af, err, c.writes)
+	}
+	for _, focus := range t3iLists["focusmode"] {
+		c := newTestCamera()
+		c.values["focusmode"] = focus
+		if af, err := prepare(c.read, c.write); !af || err != nil || c.writes != nil {
+			t.Errorf("focus mode %s: af %v, %v, wrote %q", focus, af, err, c.writes)
+		}
+	}
+
+	// Each of these is refused before anything is changed.
+	onCard := func() *testCamera {
+		c := newTestCamera()
+		c.values["capturetarget"] = "Memory card"
+		c.values["focusmode"] = "One Shot"
+		return c
+	}
+	for _, mode := range []string{"AV", "TV", "P", "Bulb", "Green", ""} {
+		c := onCard()
+		c.values["autoexposuremode"] = mode
+		af, err := prepare(c.read, c.write)
+		onlyError(t, err, camera.ErrNotManual)
+		if err.Error() != "the mode dial is not on M" || af || c.writes != nil {
+			t.Errorf("dial on %q: af %v, %q, wrote %q", mode, af, err, c.writes)
+		}
+	}
+	for _, format := range []string{"Large Fine JPEG", "RAW + Large Fine JPEG", ""} {
+		c := onCard()
+		c.values["imageformat"] = format
+		af, err := prepare(c.read, c.write)
+		onlyError(t, err, nil)
+		want := "take a photo: the camera is set to " + format + ", not to RAW"
+		if err.Error() != want || af || c.writes != nil {
+			t.Errorf("format %q: af %v, %q, wrote %q, want %q", format, af, err, c.writes, want)
+		}
+	}
+	for _, name := range []string{"autoexposuremode", "imageformat", "capturetarget", "focusmode"} {
+		c := newTestCamera()
+		c.values["focusmode"] = "One Shot"
+		c.failRead = name
+		if af, err := prepare(c.read, c.write); af || !errors.Is(err, errTestRead) || c.writes != nil {
+			t.Errorf("failed read of %s: af %v, %v, wrote %q", name, af, err, c.writes)
+		}
+	}
+
+	c = onCard()
+	want := []string{"capturetarget=Internal RAM"}
+	if af, err := prepare(c.read, c.write); !af || err != nil || !slices.Equal(c.writes, want) {
+		t.Errorf("target on the card: af %v, %v, wrote %q, want %q", af, err, c.writes, want)
+	}
+	c = onCard()
+	c.writeErr = errTestWrite
+	if af, err := prepare(c.read, c.write); af || err != errTestWrite {
+		t.Errorf("the target can't be set: af %v, %v", af, err)
+	}
+	c = onCard()
+	c.writeErr = gpError("set capturetarget", -52)
+	af, err := prepare(c.read, c.write)
+	onlyError(t, err, camera.ErrDisconnected)
+	if err != c.writeErr || af {
+		t.Errorf("the target can't be set: af %v, %q", af, err)
+	}
+}
+
+func TestShoot(t *testing.T) {
+	const file = "/ capt0000.cr2"
+	all := []string{"capture", "download " + file, "remove " + file}
+	// failed checks a photo that must not come back.
+	failed := func(t *testing.T, c *testCamera, af bool, wantErr string, wantCalls ...string) error {
+		t.Helper()
+		photo, err := shoot(c, af)
+		if err == nil || err.Error() != wantErr {
+			t.Errorf("got the error %v, want %q", err, wantErr)
+		}
+		if photo.Data != nil || photo.Ext != "" || photo.AF {
+			t.Errorf("got the photo %q %q, AF %v, and an error", photo.Data, photo.Ext, photo.AF)
+		}
+		if !slices.Equal(c.writes, wantCalls) {
+			t.Errorf("made the calls %q, want %q", c.writes, wantCalls)
+		}
+		return err
+	}
+
+	for _, af := range []bool{false, true} {
+		c := newTestCamera()
+		photo, err := shoot(c, af)
+		if err != nil || !bytes.Equal(photo.Data, c.photo) || photo.Ext != "cr2" || photo.AF != af {
+			t.Errorf("AF %v: got %q %q, AF %v, %v", af, photo.Data, photo.Ext, photo.AF, err)
+		}
+		if !slices.Equal(c.writes, all) {
+			t.Errorf("AF %v: made the calls %q, want %q", af, c.writes, all)
+		}
+	}
+	for name, want := range map[string]string{"capt0012.CR2": "cr2", "capt0000.nef": "nef", "capt0000": "", "capt.b.arw": "arw"} {
+		c := newTestCamera()
+		c.name = name
+		if photo, err := shoot(c, false); err != nil || photo.Ext != want {
+			t.Errorf("%s: got the type %q, %v, want %q", name, photo.Ext, err, want)
+		}
+	}
+	t.Run("in memory under the card's folder", func(t *testing.T) {
+		// libgphoto2 lists a Nikon's photo in memory like this.
+		c := newTestCamera()
+		c.folder = "/store_00010001"
+		c.name = "capt0000.nef"
+		const file = "/store_00010001 capt0000.nef"
+		want := []string{"capture", "download " + file, "remove " + file}
+		photo, err := shoot(c, false)
+		if err != nil || !bytes.Equal(photo.Data, c.photo) || !slices.Equal(c.writes, want) {
+			t.Errorf("got %q, %v after the calls %q, want %q", photo.Data, err, c.writes, want)
+		}
+	})
+
+	t.Run("no photo", func(t *testing.T) {
+		const hint = " (the lens is on AF, so the camera may not have found focus)"
+		c := newTestCamera()
+		c.captureErr = gpError("take a photo", -110)
+		onlyError(t, failed(t, c, false, c.captureErr.Error(), "capture"), nil)
+		c = newTestCamera()
+		c.captureErr = gpError("take a photo", -1)
+		onlyError(t, failed(t, c, true, c.captureErr.Error()+hint, "capture"), nil)
+		c = newTestCamera()
+		c.captureErr = gpError("take a photo", -52)
+		onlyError(t, failed(t, c, false, c.captureErr.Error(), "capture"), camera.ErrDisconnected)
+		c = newTestCamera()
+		c.captureErr = gpError("take a photo", -52)
+		onlyError(t, failed(t, c, true, c.captureErr.Error()+hint, "capture"), camera.ErrDisconnected)
+	})
+	t.Run("on the card", func(t *testing.T) {
+		// Nothing on the card is read or deleted.
+		c := newTestCamera()
+		c.folder = "/store_00020001/DCIM/100CANON"
+		c.name = "IMG_8752.CR2"
+		failed(t, c, false, "take a photo: the camera saved it to its card as /store_00020001/DCIM/100CANON/IMG_8752.CR2", "capture")
+		c = newTestCamera()
+		c.name = "IMG_8752.CR2"
+		failed(t, c, true, "take a photo: the camera saved it to its card as /IMG_8752.CR2", "capture")
+		c = newTestCamera()
+		c.name = "cap_0001.cr2"
+		failed(t, c, false, "take a photo: the camera saved it to its card as /cap_0001.cr2", "capture")
+	})
+	t.Run("no download", func(t *testing.T) {
+		c := newTestCamera()
+		c.downloadErr = gpError("download the photo", -7)
+		onlyError(t, failed(t, c, false, c.downloadErr.Error(), all...), nil)
+		c = newTestCamera()
+		c.downloadErr = gpError("download the photo", -52)
+		onlyError(t, failed(t, c, true, c.downloadErr.Error(), all...), camera.ErrDisconnected)
+	})
+	t.Run("part of the photo", func(t *testing.T) {
+		for _, test := range []struct {
+			photo string
+			size  uint64
+			want  string
+		}{
+			{"123456789", 10, "download the photo: got 9 of 10 bytes"},
+			{"1234567890", 9, "download the photo: got 10 of 9 bytes"},
+			{"", 25000000, "download the photo: got 0 of 25000000 bytes"},
+			{"", 0, "download the photo: got 0 of 0 bytes"},
+		} {
+			c := newTestCamera()
+			c.photo = []byte(test.photo)
+			c.size = test.size
+			onlyError(t, failed(t, c, true, test.want, all...), nil)
+		}
+	})
+}
+
+// showing returns a driver whose live view is on and shows v.
+func showing(v view) *driver {
+	size := 1 / v.zoom
+	return &driver{
+		live:   true,
+		zoom:   v.zoom,
+		part:   camera.Part{X: v.x, Y: v.y, W: size, H: size},
+		sensor: image.Pt(6000, 4000),
+	}
+}
+
+func TestTakePhoto(t *testing.T) {
+	capture := []string{"capture"}
+	photoCalls := []string{"capture", "download / capt0000.cr2", "remove / capt0000.cr2"}
+	toMemory := []string{"capturetarget=Internal RAM"}
+	atSpot := []string{"eoszoomposition=1200,2000", "eoszoom=5"}
+	atEdge := []string{"eoszoomposition=4800,3200", "eoszoom=5"}
+	atCorner := []string{"eoszoomposition=0,0", "eoszoom=5"}
+	errCapture := gpError("take a photo", -110)
+	errDownload := gpError("download the photo", -7)
+
+	nothing := func(*testCamera) {}
+	onCard := func(c *testCamera) { c.values["capturetarget"] = "Memory card" }
+	offM := func(c *testCamera) { c.values["autoexposuremode"] = "AV" }
+	noFormat := func(c *testCamera) { c.failRead = "imageformat" }
+	noPhoto := func(c *testCamera) { c.captureErr = errCapture }
+	noPhotoOnAF := func(c *testCamera) {
+		c.values["focusmode"] = "One Shot"
+		c.captureErr = errCapture
+	}
+	gone := func(c *testCamera) { c.captureErr = gpError("take a photo", -52) }
+	noDownload := func(c *testCamera) { c.downloadErr = errDownload }
+	for _, tt := range []struct {
+		name    string
+		from    view
+		setup   func(c *testCamera)
+		calls   []string
+		want    view
+		wantErr error
+	}{
+		{"at 1x", whole, nothing, photoCalls, whole, nil},
+		{"at 5x", spot, nothing, slices.Concat(photoCalls, atSpot), spot, nil},
+		{"at 5x at the edge", farSpot, nothing, slices.Concat(photoCalls, atEdge), farSpot, nil},
+		{"at 5x in the corner", corner, nothing, slices.Concat(photoCalls, atCorner), corner, nil},
+		{"the target is the card", spot, onCard, slices.Concat(toMemory, photoCalls, atSpot), spot, nil},
+		{"the dial is off M", spot, offM, nil, spot, camera.ErrNotManual},
+		{"the format can't be read", spot, noFormat, nil, spot, errTestRead},
+		{"no photo at 5x", spot, noPhoto, slices.Concat(capture, atSpot), spot, errCapture},
+		{"no photo at 1x", whole, noPhoto, capture, whole, errCapture},
+		{"no photo on AF", spot, noPhotoOnAF, slices.Concat(capture, atSpot), spot, errCapture},
+		{"the camera is gone at 5x", spot, gone, slices.Concat(capture, atSpot), spot, camera.ErrDisconnected},
+		{"no download at 5x", spot, noDownload, slices.Concat(photoCalls, atSpot), spot, errDownload},
+	} {
+		c := newTestCamera()
+		tt.setup(c)
+		d := showing(tt.from)
+		photo, err := d.takePhoto(c.read, c.write, c)
+		if !errors.Is(err, tt.wantErr) {
+			t.Errorf("%s: got %v, want %v", tt.name, err, tt.wantErr)
+		}
+		if tt.wantErr == nil && (!bytes.Equal(photo.Data, c.photo) || photo.Ext != "cr2" || photo.AF) {
+			t.Errorf("%s: got the photo %q %q, AF %v", tt.name, photo.Data, photo.Ext, photo.AF)
+		}
+		if tt.wantErr != nil && (photo.Data != nil || photo.Ext != "" || photo.AF) {
+			t.Errorf("%s: got the photo %q %q, AF %v, and an error", tt.name, photo.Data, photo.Ext, photo.AF)
+		}
+		if !slices.Equal(c.writes, tt.calls) {
+			t.Errorf("%s: made the calls %q, want %q", tt.name, c.writes, tt.calls)
+		}
+		wantView(t, d, tt.want)
+	}
+
+	t.Run("on AF", func(t *testing.T) {
+		c := newTestCamera()
+		c.values["focusmode"] = "AI Servo"
+		photo, err := showing(whole).takePhoto(c.read, c.write, c)
+		if err != nil || !photo.AF {
+			t.Errorf("got AF %v, %v", photo.AF, err)
+		}
+	})
+	t.Run("5x can't be shown again", func(t *testing.T) {
+		for failAt := 1; failAt <= 2; failAt++ {
+			c := newTestCamera()
+			d := showing(spot)
+			var writes int
+			photo, err := d.takePhoto(c.read, func(name, value string) error {
+				if writes++; writes == failAt {
+					return errTestWrite
+				}
+				return nil
+			}, c)
+			// The photo is not lost over it.
+			if err != nil || !bytes.Equal(photo.Data, c.photo) || writes != failAt {
+				t.Errorf("write %d fails: got %q, %v after %d writes", failAt, photo.Data, err, writes)
+			}
+			wantView(t, d, whole)
+		}
+	})
+}
+
+// There is no camera, so every call that asks it fails, each with its own start.
+func TestPhotoWithoutCamera(t *testing.T) {
+	d := unopened(t)
+	defer d.Close()
+	wantStart := func(err error, start string) {
+		t.Helper()
+		onlyError(t, err, nil)
+		if !strings.HasPrefix(err.Error(), start) {
+			t.Errorf("got %q, want it to start with %q", err, start)
+		}
+	}
+
+	photo, err := d.TakePhoto()
+	wantStart(err, "read autoexposuremode: ")
+	if photo.Data != nil {
+		t.Error("got a photo and an error")
+	}
+	folder, name, err := d.capture()
+	wantStart(err, "take a photo: ")
+	if folder != "" || name != "" {
+		t.Errorf("got %q, %q and an error", folder, name)
+	}
+	data, size, err := d.download("/", "capt0000.cr2")
+	wantStart(err, "download the photo: ")
+	if data != nil || size != 0 {
+		t.Errorf("got %d bytes of %d and an error", len(data), size)
+	}
+	d.remove("/", "capt0000.cr2") // has nothing to return
+}
+
 // TestSensorSizeLogged needs a Canon EOS camera on USB, and
 // COINBENCH_CAMERA=open. It checks the size that libgphoto2 logs while
 // connecting against the one in focusinfo, if that has one.
@@ -852,6 +1192,105 @@ func TestMagnification(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("live view is off and the camera is closed, the frames are in %s", dir)
+}
+
+// TestPhoto needs a Canon EOS camera on USB with the mode dial on M, and
+// COINBENCH_CAMERA=open. It takes three photos and saves them with three
+// frames. It deletes nothing from the card.
+func TestPhoto(t *testing.T) {
+	if useUSB(t) != "open" {
+		t.Skip("COINBENCH_CAMERA is not open")
+	}
+	cam, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := cam.Close(); err != nil {
+			t.Errorf("THE CAMERA MAY STILL HAVE LIVE VIEW ON, look at its mirror: %v", err)
+			return
+		}
+		t.Log("live view is off and the camera is closed")
+	})
+	dir, err := os.MkdirTemp("", "coinbench-photos-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the photos and frames are in %s", dir)
+
+	taken := 0
+	take := func(name string) []byte {
+		t.Helper()
+		start := time.Now()
+		photo, err := cam.TakePhoto()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// On a Canon EOS libgphoto2 names the photos in memory from capt0000 on
+		// each connect. remove() must have freed its copy.
+		left := fmt.Sprintf("capt%04d.cr2", taken)
+		taken++
+		if _, _, err := cam.(*driver).download("/", left); err == nil {
+			t.Errorf("%s: libgphoto2 still has /%s", name, left)
+		}
+		t.Logf("%s: %d bytes of %s in %v, AF %v", name, len(photo.Data), photo.Ext, time.Since(start).Round(time.Millisecond), photo.AF)
+		if err := os.WriteFile(filepath.Join(dir, name+"."+photo.Ext), photo.Data, 0o644); err != nil {
+			t.Error(err)
+		}
+		img, err := raw.Decode(photo.Data)
+		if err != nil {
+			t.Fatalf("%s is not a RAW file: %v", name, err)
+		}
+		img.Close()
+		return photo.Data
+	}
+	// frame saves the fifth frame from now and logs how long the first one
+	// took. Over a second means that live view was off.
+	frame := func(name string) (width int) {
+		t.Helper()
+		var data []byte
+		for i := range 5 {
+			start := time.Now()
+			next, err := cam.LiveViewFrame()
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if i == 0 {
+				t.Logf("%s: the first frame took %v", name, time.Since(start).Round(time.Millisecond))
+			}
+			data = next
+		}
+		config, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Error(err)
+		}
+		return config.Width
+	}
+
+	first := take("live-view-off")
+	wide := frame("whole-frame.jpg")
+	if err := cam.SetMagnification(5, 0.5, 0.5); err != nil {
+		t.Fatal(err)
+	}
+	narrow := frame("magnified-before.jpg")
+	if narrow == wide {
+		t.Fatalf("the magnified frame is %d wide, like the whole one, so this can't tell them apart", narrow)
+	}
+	// The third photo comes right after the second, with no frame between.
+	second := take("magnified")
+	third := take("right-after")
+	middle := view{5, 0.4, 0.4}
+	wantView(t, cam, middle)
+	if got := frame("magnified-after.jpg"); got != narrow {
+		t.Errorf("after the photos the frame is %d wide, not %d as before them", got, narrow)
+	}
+	wantView(t, cam, middle)
+	if bytes.Equal(first, second) || bytes.Equal(second, third) {
+		t.Error("got the same photo twice")
+	}
 }
 
 // TestSettings needs a T3i on USB with the mode dial on M, and

@@ -78,6 +78,7 @@ import (
 	"image"
 	"io/fs"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -330,12 +331,8 @@ func setting(read readFunc, s camera.Setting) (string, []string, error) {
 	if !ok {
 		return "", nil, fmt.Errorf("unknown setting %q", s)
 	}
-	mode, _, err := read("autoexposuremode")
-	if err != nil {
+	if err := checkManual(read); err != nil {
 		return "", nil, err
-	}
-	if mode != "Manual" {
-		return "", nil, camera.ErrNotManual
 	}
 	value, choices, err := read(name)
 	if err != nil {
@@ -345,6 +342,18 @@ func setting(read readFunc, s camera.Setting) (string, []string, error) {
 		return slices.Contains(unusable, choice)
 	})
 	return value, choices, nil
+}
+
+// checkManual returns ErrNotManual unless the mode dial is on M.
+func checkManual(read readFunc) error {
+	mode, _, err := read("autoexposuremode")
+	if err != nil {
+		return err
+	}
+	if mode != "Manual" {
+		return camera.ErrNotManual
+	}
+	return nil
 }
 
 func setSetting(read readFunc, write writeFunc, s camera.Setting, value string) error {
@@ -452,6 +461,159 @@ func (d *driver) magnify(write writeFunc, zoom, x, y float64) error {
 	}
 	d.zoom, d.part = zoom, part
 	return nil
+}
+
+// library is what a photo needs from libgphoto2. The tests have their own.
+type library interface {
+	// capture takes the photo and returns where libgphoto2 lists it.
+	capture() (folder, name string, err error)
+	// download also returns the size that the camera announced.
+	download(folder, name string) (data []byte, size uint64, err error)
+	remove(folder, name string)
+}
+
+func (d *driver) TakePhoto() (camera.Photo, error) {
+	if d.cam == nil {
+		return camera.Photo{}, camera.ErrClosed
+	}
+	return d.takePhoto(d.config, d.setConfig, d)
+}
+
+// takePhoto is TakePhoto() with the camera behind read(), write() and lib.
+func (d *driver) takePhoto(read readFunc, write writeFunc, lib library) (camera.Photo, error) {
+	af, err := prepare(read, write)
+	if err != nil {
+		return camera.Photo{}, err
+	}
+	// Whatever the outcome of the shot, always show the view again: even a
+	// failed shot may have fired the shutter, which puts live view back at 1x.
+	defer d.showAgain(write)
+	return shoot(lib, af)
+}
+
+// prepare checks the mode dial and the format, and makes the camera keep the
+// photo in its memory. It reports whether the lens is on autofocus.
+func prepare(read readFunc, write writeFunc) (af bool, err error) {
+	if err := checkManual(read); err != nil {
+		return false, err
+	}
+	format, _, err := read("imageformat")
+	if err != nil {
+		return false, err
+	}
+	if format != "RAW" {
+		return false, fmt.Errorf("take a photo: the camera is set to %s, not to RAW", format)
+	}
+	// libgphoto2 takes the target from ~/.gphoto/settings when it starts, and
+	// sends it to the camera before each photo.
+	target, _, err := read("capturetarget")
+	if err != nil {
+		return false, err
+	}
+	if target != "Internal RAM" {
+		if err := write("capturetarget", "Internal RAM"); err != nil {
+			return false, err
+		}
+	}
+	focus, _, err := read("focusmode")
+	if err != nil {
+		return false, err
+	}
+	return focus != "Manual", nil
+}
+
+// shoot takes the photo and fetches it from the camera's memory.
+func shoot(lib library, af bool) (camera.Photo, error) {
+	folder, name, err := lib.capture()
+	if err != nil {
+		if af {
+			err = fmt.Errorf("%w (the lens is on AF, so the camera may not have found focus)", err)
+		}
+		return camera.Photo{}, err
+	}
+	// libgphoto2 gives a photo in the camera's memory a name of its own. Only
+	// for those does it answer the delete itself, without asking the camera.
+	if !strings.HasPrefix(name, "capt") {
+		return camera.Photo{}, fmt.Errorf("take a photo: the camera saved it to its card as %s", path.Join(folder, name))
+	}
+	data, size, err := lib.download(folder, name)
+	lib.remove(folder, name)
+	if err != nil {
+		return camera.Photo{}, err
+	}
+	if len(data) == 0 || uint64(len(data)) != size {
+		return camera.Photo{}, fmt.Errorf("download the photo: got %d of %d bytes", len(data), size)
+	}
+	return camera.Photo{
+		Data: data,
+		Ext:  strings.ToLower(strings.TrimPrefix(path.Ext(name), ".")),
+		AF:   af,
+	}, nil
+}
+
+// showAgain magnifies live view as it was before a photo. The camera goes
+// back to the whole frame when it takes one.
+func (d *driver) showAgain(write writeFunc) {
+	zoom, part := d.zoom, d.part
+	if zoom == 1 {
+		return
+	}
+	// If this fails, Magnification() says the whole frame, which is what the
+	// camera shows after a photo.
+	d.zoom, d.part = 1, camera.WholeFrame
+	_ = d.magnify(write, zoom, part.X+part.W/2, part.Y+part.H/2)
+}
+
+func (d *driver) capture() (folder, name string, err error) {
+	var where C.CameraFilePath
+	rc := C.gp_camera_capture(d.cam, C.GP_CAPTURE_IMAGE, &where, nil)
+	if err := gpError("take a photo", int(rc)); err != nil {
+		return "", "", err
+	}
+	return C.GoString(&where.folder[0]), C.GoString(&where.name[0]), nil
+}
+
+func (d *driver) download(folder, name string) ([]byte, uint64, error) {
+	const doing = "download the photo"
+	cfolder := C.CString(folder)
+	defer C.free(unsafe.Pointer(cfolder))
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+
+	var info C.CameraFileInfo
+	if err := gpError(doing, int(C.gp_camera_file_get_info(d.cam, cfolder, cname, &info, nil))); err != nil {
+		return nil, 0, err
+	}
+	if info.file.fields&C.GP_FILE_INFO_SIZE == 0 {
+		return nil, 0, errors.New(doing + ": the camera did not say how large it is")
+	}
+	var file *C.CameraFile
+	if err := gpError(doing, int(C.gp_file_new(&file))); err != nil {
+		return nil, 0, err
+	}
+	defer C.gp_file_unref(file)
+	rc := C.gp_camera_file_get(d.cam, cfolder, cname, C.GP_FILE_TYPE_NORMAL, file, nil)
+	if err := gpError(doing, int(rc)); err != nil {
+		return nil, 0, err
+	}
+	// data belongs to file.
+	var data *C.char
+	var size C.ulong
+	if err := gpError(doing, int(C.gp_file_get_data_and_size(file, &data, &size))); err != nil {
+		return nil, 0, err
+	}
+	return C.GoBytes(unsafe.Pointer(data), C.int(size)), uint64(info.file.size), nil
+}
+
+// remove frees libgphoto2's copy of a photo that was in the camera's memory.
+// If that fails nothing is lost, and libgphoto2 frees it when the camera is
+// closed.
+func (d *driver) remove(folder, name string) {
+	cfolder := C.CString(folder)
+	defer C.free(unsafe.Pointer(cfolder))
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	C.gp_camera_file_delete(d.cam, cfolder, cname, nil)
 }
 
 // config reads a setting under libgphoto2's name for it.

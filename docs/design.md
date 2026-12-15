@@ -116,7 +116,8 @@ Measured on a T3i with firmware 1.0.2:
 | After live view was off | 1x again. The camera still has the last position |
 | Shutter | 30 s to 1/4000 in 1/3 stops, changed in under 50 ms during live view |
 | ISO | Full stops, 100 to 12800 |
-| Photo | About 25 MB, 1.7 to 1.9 s on MF including the transfer |
+| Photo | About 25 MB, 1.7 to 1.9 s on MF including the transfer. 34 s at the slowest shutter, 30 s |
+| A photo during 5x | Live view stays on and goes back to 1x. coinbench sends the position and 5x again, and live view moves again after about 0.6 s |
 | Repeatability | Repeated photos differ by up to 0.07 stop |
 
 These affect the design:
@@ -126,8 +127,15 @@ These affect the design:
   asks for 5x, every time.
 - coinbench steps the shutter through the list the camera reports, and doesn't
   calculate speeds. The list uses rounded names such as `10.3` and `0.3`.
-- With the lens on AF, a photo takes about twice as long and the camera may refocus.
-  The camera reports its focus mode as `Manual` on MF, so coinbench checks and warns.
+- With the lens on AF and libgphoto2 2.5.27, a photo takes about twice as long, 3.6 s
+  against 1.9 s. By its source libgphoto2 then waits up to 2 s for a focus result. In two
+  tries the focus didn't move. The camera reports its focus mode as `Manual` on MF and as
+  `One Shot` on AF, so coinbench can tell.
+- libgphoto2 copies a Canon's photo to the computer while it takes it, and by its source
+  gives up after 90 s. So on the T3i a transfer that fails reads as a photo that failed.
+- A photo with live view off leaves it off.
+- Right after the cable is pulled, the first call fails without saying that the camera is
+  gone. The next call says so. Not tried with a photo.
 - The orientation tag in the RAW file can be wrong when the camera points straight
   down. coinbench ignores it.
 - When a program was killed during live view, the camera stopped answering until its
@@ -157,7 +165,7 @@ each time it reconnects.
 Each time it connects, coinbench also sets the camera to RAW, and leaves it on RAW. If the
 camera can't be set to RAW, the page says so and coinbench keeps trying. For now
 coinbench only works with Canon EOS cameras. On other makes libgphoto2 has other names for
-the image format or for the mode dial.
+the image format, the mode dial, where photos go and the focus mode.
 
 With more than one camera on USB, the page names them. coinbench connects once only one
 is left.
@@ -192,6 +200,33 @@ magnify, and everything else works.
 libgphoto2 doesn't say how far a Canon EOS magnifies or what live view shows. So the driver
 assumes 1x and 5x, takes 5x to be a fifth of the frame each way, and keeps track of the view
 itself.
+
+### Photos
+
+coinbench takes a photo, copies it from the camera's memory to the computer and removes it
+from that memory. Nothing goes to the card. libgphoto2 remembers where photos go in
+`~/.gphoto/settings`, which the `gphoto2` command uses too. If that file says the card when
+coinbench starts, coinbench changes it to the camera's memory before the first photo. If a
+photo lands on the card anyway, coinbench says where it is and leaves it there. It never
+deletes anything from the card.
+
+Before a photo coinbench checks that the mode dial is on M and that the camera is set to
+RAW. Afterwards it compares what arrived with the size that the camera announced, and
+refuses a photo that is not complete. On cameras where libgphoto2 takes and downloads the
+photo in one step, that step does this check.
+
+An error says whether taking the photo failed or downloading it. On those cameras a failed
+download reads as a failed photo.
+
+A photo takes as long as the shutter and the transfer. No live view frames come meanwhile,
+and live view carries on afterwards. A camera can go back to the whole frame when it takes
+a photo, so coinbench then magnifies live view again as it was. The session waits for a
+photo that has started, also when coinbench is closing.
+
+With the lens on autofocus the camera may refocus before the photo. coinbench still asks for
+the photo and says with it that the lens was on autofocus. libgphoto2 may refuse the photo
+when the camera reports no focus, and then the error says that the camera may not have found
+focus.
 
 ### Session
 
