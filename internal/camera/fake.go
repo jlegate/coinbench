@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"image"
-	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +20,9 @@ const (
 	fakeWidth     = 1056
 	fakeHeight    = 704
 	fakeFrameTime = 40 * time.Millisecond
+	// A real camera can send smaller frames when magnified.
+	fakeMagnifiedWidth  = 1024
+	fakeMagnifiedHeight = 680
 
 	fakeFrameCount = 16
 )
@@ -47,6 +50,8 @@ type Fake struct {
 	settings     map[Setting]string
 	zoom         float64
 	part         Part
+	// The frames of part, each made when it is first asked for.
+	magnified [fakeFrameCount][]byte
 }
 
 func NewFake() *Fake {
@@ -101,9 +106,15 @@ func (f *Fake) LiveViewFrame() ([]byte, error) {
 		return nil, err
 	}
 	f.liveView = true
-	frame := fakeFrame(f.frames % fakeFrameCount)
+	i := f.frames % fakeFrameCount
 	f.frames++
-	return bytes.Clone(frame), nil
+	if f.part == WholeFrame {
+		return bytes.Clone(fakeFrame(i)), nil
+	}
+	if f.magnified[i] == nil {
+		f.magnified[i] = encodeFakeFrame(f.part, i)
+	}
+	return bytes.Clone(f.magnified[i]), nil
 }
 
 func (f *Fake) StopLiveView() error {
@@ -120,8 +131,6 @@ func (f *Fake) MagnificationChoices() []float64 {
 	return []float64{1, 5}
 }
 
-// SetMagnification only keeps the values for Magnification(). The frames
-// stay the same.
 func (f *Fake) SetMagnification(zoom, x, y float64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -135,7 +144,7 @@ func (f *Fake) SetMagnification(zoom, x, y float64) error {
 	if zoom != 1 && !f.liveView {
 		return ErrLiveViewOff
 	}
-	f.zoom, f.part = zoom, part
+	f.show(zoom, part)
 	return nil
 }
 
@@ -200,7 +209,13 @@ func (f *Fake) Close() error {
 // stop needs f.mu held. Live view shows the whole frame when it comes back.
 func (f *Fake) stop() {
 	f.liveView = false
-	f.zoom, f.part = 1, WholeFrame
+	f.show(1, WholeFrame)
+}
+
+// show needs f.mu held.
+func (f *Fake) show(zoom float64, part Part) {
+	f.zoom, f.part = zoom, part
+	f.magnified = [fakeFrameCount][]byte{}
 }
 
 // check needs f.mu held.
@@ -233,17 +248,22 @@ var fakeFrames [fakeFrameCount]struct {
 func fakeFrame(i int) []byte {
 	slot := &fakeFrames[i]
 	slot.once.Do(func() {
-		slot.data = encodeFakeFrame(i)
+		slot.data = encodeFakeFrame(WholeFrame, i)
 	})
 	return slot.data
 }
 
-// encodeFakeFrame draws a white bar on grey, one step further for each i.
-func encodeFakeFrame(i int) []byte {
-	const barWidth = fakeWidth / fakeFrameCount
-	img := image.NewGray(image.Rect(0, 0, fakeWidth, fakeHeight))
-	draw.Draw(img, img.Bounds(), image.NewUniform(color.Gray{Y: 128}), image.Point{}, draw.Src)
-	bar := image.Rect(i*barWidth, 0, (i+1)*barWidth, fakeHeight)
+// encodeFakeFrame draws part of the scene, and over it a white bar that is one
+// step further for each i.
+func encodeFakeFrame(part Part, i int) []byte {
+	size := image.Pt(fakeWidth, fakeHeight)
+	if part != WholeFrame {
+		size = image.Pt(fakeMagnifiedWidth, fakeMagnifiedHeight)
+	}
+	img := image.NewGray(image.Rectangle{Max: size})
+	drawFakeScene(img, part)
+	barWidth := size.X / fakeFrameCount
+	bar := image.Rect(i*barWidth, 0, (i+1)*barWidth, size.Y)
 	draw.Draw(img, bar, image.White, image.Point{}, draw.Src)
 
 	var buf bytes.Buffer
@@ -251,4 +271,46 @@ func encodeFakeFrame(i int) []byte {
 		panic(err)
 	}
 	return buf.Bytes()
+}
+
+// drawFakeScene draws the part of the fake's scene that img shows: a round
+// coin on grey, under a grid with a line every tenth of the frame and a cross
+// in the middle, inside a black border.
+func drawFakeScene(img *image.Gray, part Part) {
+	size := img.Bounds().Size()
+	// at returns the pixel for a place in the frame, which can lie outside img.
+	at := func(x, y float64) image.Point {
+		return image.Pt(
+			int((x-part.X)/part.W*float64(size.X)),
+			int((y-part.Y)/part.H*float64(size.Y)),
+		)
+	}
+	// draw.Draw() takes ten times as long on a grey picture.
+	fill := func(r image.Rectangle, shade uint8) {
+		r = r.Intersect(img.Bounds())
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			row := img.Pix[img.PixOffset(r.Min.X, y):img.PixOffset(r.Max.X, y)]
+			for i := range row {
+				row[i] = shade
+			}
+		}
+	}
+	fill(image.Rectangle{Min: at(0.01, 0.01), Max: at(0.99, 0.99)}, 128)
+
+	const radius = 0.3 // of the frame's height
+	for row := range size.Y {
+		y := part.Y + part.H*float64(row)/float64(size.Y)
+		if across := radius*radius - (y-0.5)*(y-0.5); across > 0 {
+			half := math.Sqrt(across) * fakeHeight / fakeWidth
+			fill(image.Rect(at(0.5-half, 0).X, row, at(0.5+half, 0).X, row+1), 208)
+		}
+	}
+	for i := 1; i < 10; i++ {
+		line := float64(i) / 10
+		fill(image.Rectangle{Min: at(line, 0.01), Max: at(line+0.004, 0.99)}, 64)
+		fill(image.Rectangle{Min: at(0.01, line), Max: at(0.99, line+0.004)}, 64)
+	}
+	// A black cross marks the middle, its arms as long as each other.
+	fill(image.Rectangle{Min: at(0.48, 0.497), Max: at(0.52, 0.503)}, 0)
+	fill(image.Rectangle{Min: at(0.498, 0.47), Max: at(0.502, 0.53)}, 0)
 }

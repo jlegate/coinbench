@@ -439,3 +439,129 @@ func TestFakeMagnification(t *testing.T) {
 		wantShows(f, 1, WholeFrame, "after Close")
 	})
 }
+
+// shades reads two frames and returns how bright each place in the picture
+// is, in fractions of the picture. The bar is over a place in one of two
+// frames at most, so the darker one counts.
+func shades(t *testing.T, f *Fake, width, height int, places ...[2]float64) []int {
+	t.Helper()
+	got := make([]int, len(places))
+	for round := range 2 {
+		img, err := jpeg.Decode(bytes.NewReader(readFrame(t, f)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size := img.Bounds().Size(); size.X != width || size.Y != height {
+			t.Fatalf("the frame is %v, want %dx%d", size, width, height)
+		}
+		for i, place := range places {
+			r, _, _, _ := img.At(int(place[0]*float64(width)), int(place[1]*float64(height))).RGBA()
+			if shade := int(r >> 8); round == 0 || shade < got[i] {
+				got[i] = shade
+			}
+		}
+	}
+	return got
+}
+
+// The scene's shades. JPEG moves them a little.
+const (
+	border     = 0
+	line       = 64
+	background = 128
+	coin       = 208
+)
+
+func wantShades(t *testing.T, when string, got []int, want ...int) {
+	t.Helper()
+	for i := range want {
+		if d := got[i] - want[i]; d < -8 || d > 8 {
+			t.Errorf("%s the shades are %v, want %v", when, got, want)
+			return
+		}
+	}
+}
+
+func TestFakeShowsThePart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := NewFake()
+		// The frame's corner, bare background, the line at 0.3 across and at
+		// 0.3 down, the coin's middle, and the coin's left and upper ends.
+		got := shades(t, f, 1056, 704,
+			[2]float64{0.002, 0.002},
+			[2]float64{0.05, 0.15},
+			[2]float64{0.302, 0.15},
+			[2]float64{0.05, 0.302},
+			[2]float64{0.55, 0.55},
+			[2]float64{0.33, 0.55},
+			[2]float64{0.55, 0.23},
+		)
+		wantShades(t, "at 1x", got, border, background, line, line, coin, coin, coin)
+
+		// The same places of the frame, where they are in each part.
+		for _, tt := range []struct {
+			x, y   float64 // the middle that is asked for
+			places [][2]float64
+			want   []int
+		}{
+			{
+				0, 0,
+				[][2]float64{
+					{0.01, 0.01},
+					{0.25, 0.75},
+					{0.51, 0.25},
+					{0.25, 0.51},
+					{0.75, 0.75},
+				},
+				[]int{border, background, line, line, background},
+			},
+			{0.55, 0.55, [][2]float64{{0.5, 0.5}, {0.26, 0.4}, {0.4, 0.26}, {0.9, 0.9}}, []int{coin, line, line, coin}},
+			{0.5, 0.2, [][2]float64{{0.55, 0.25}, {0.55, 0.75}}, []int{background, coin}},
+			{
+				1, 1,
+				[][2]float64{
+					{0.99, 0.99},
+					{0.99, 0.5},
+					{0.5, 0.99},
+					{0.75, 0.75},
+				},
+				[]int{border, border, border, background},
+			},
+		} {
+			if err := f.SetMagnification(5, tt.x, tt.y); err != nil {
+				t.Fatal(err)
+			}
+			wantShades(t, fmt.Sprintf("at 5x around %v,%v", tt.x, tt.y), shades(t, f, 1024, 680, tt.places...), tt.want...)
+		}
+
+		// Each part has its own 16 frames.
+		seen := map[string]bool{}
+		for range 2 {
+			for i := range fakeFrameCount {
+				if frame := string(readFrame(t, f)); seen[frame] {
+					t.Errorf("frame %d came up before", i)
+				} else {
+					seen[frame] = true
+				}
+			}
+			if err := f.SetMagnification(5, 0.5, 0.5); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The caller owns a magnified frame too, and it comes again after 16.
+		first := readFrame(t, f)
+		want := bytes.Clone(first)
+		clear(first)
+		for range fakeFrameCount - 1 {
+			readFrame(t, f)
+		}
+		if !bytes.Equal(readFrame(t, f), want) {
+			t.Error("the first magnified frame was different the second time around")
+		}
+
+		if err := f.SetMagnification(1, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		wantShades(t, "back at 1x", shades(t, f, 1056, 704, [2]float64{0.55, 0.55}, [2]float64{0.05, 0.15}), coin, background)
+	})
+}

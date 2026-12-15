@@ -27,7 +27,16 @@
     <button type="button" name="aperture" value="-1" aria-label="Aperture brighter">Brighter</button>
     <p id="exposure-note" role="status"></p>
   </fieldset>
-  <img id="live" alt="Live view" hidden>
+  <fieldset id="magnify" hidden>
+    <legend>Magnification</legend>
+    <!-- The script makes a button for each magnification. -->
+    <span id="levels"></span>
+    <span id="magnify-hint">Click on the picture to magnify that spot, and again to move there.</span>
+    <p id="cant-magnify" hidden>coinbench can't magnify live view on this camera.</p>
+    <p id="magnify-note" role="status"></p>
+  </fieldset>
+  <!-- Clips the picture when the page enlarges it. -->
+  <div id="frame"><img id="live" alt="Live view" hidden></div>
   <p id="paused" hidden>Live view is paused. <button id="start" type="button">Start live view</button></p>
 </body>
 </html>

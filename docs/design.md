@@ -1,7 +1,7 @@
 # coinbench design
 
-Status: in progress. Live view and the exposure controls work. The rest, such as taking
-photos, is still planned.
+Status: in progress. Live view, the exposure controls and the magnified view work. The
+rest, such as taking photos, is still planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -481,7 +481,7 @@ sharper. To focus, move the camera until the number peaks.
 | `GET /api/status` | Camera, battery, warnings, what's running, whether the page's stream is open |
 | `GET /live.mjpg` | Live view as MJPEG |
 | `GET`, `PUT /api/settings` | Exposure settings and the allowed choices |
-| `PUT /api/magnification` | Magnification and position |
+| `GET`, `PUT /api/magnification` | What live view shows, and changing it |
 | `POST /api/captures` | Take a photo |
 | `POST`, `DELETE /api/highlights` | Start or cancel a highlight check |
 | `GET /api/photos` | List saved photos |
@@ -510,6 +510,30 @@ second. So a held arrow key or fast clicks send one change, and live view goes o
 camera refuses a change, the page says why and goes back to what the camera has. A value that
 can't be chosen, such as bulb, is shown until you choose another.
 
+Above the picture is a button for each magnification: the whole frame, each one that the
+camera offers, and one more at twice the camera's highest. That last one is the page's
+own. It asks the camera for its highest and shows the picture at twice the size, cut to
+the same box. A click on the picture puts that spot in the middle, magnified, and a click
+on the magnified picture moves there. Near an edge of the frame the camera keeps its part
+inside the frame.
+
+`GET /api/magnification` returns what live view shows and what the camera offers, such as
+`{"zoom": 5, "part": {"x": 0.4, "y": 0.4, "w": 0.2, "h": 0.2}, "choices": [1, 5]}`. The
+part is in fractions of the frame. `PUT /api/magnification` takes
+`{"zoom": 5, "x": 0.5, "y": 0.5}`, the place for the middle, and returns the same as `GET`.
+A magnification that the camera doesn't have and a missing field return 400. Above 1x, a
+place outside the frame returns 400, and with live view off it's 409. Without a camera or
+with a busy one it's 503. If the camera refuses, it's 500 with the driver's reason. A
+camera that coinbench can't magnify refuses that way too.
+
+The page works in fractions of the frame and knows no sensor size. It reads the view once
+a second with the settings. That is how it follows another page and live view
+that was off. The doubling belongs to each page: another page shows the camera's picture
+as it is. Once a page has read the view, its buttons don't move the camera away from where
+another page has put it. Before that read, they can move it back to where this page last
+had it. The picture has the same width at every magnification, whatever size the camera's
+frames have.
+
 There's no login. The server only listens on 127.0.0.1, and it checks the `Host`,
 `Origin` and `Sec-Fetch-Site` headers, since any website open in the same browser could
 otherwise send requests to it and operate the camera. Links to the page from other sites
@@ -518,8 +542,9 @@ still work.
 ## Testing
 
 - The fake camera serves generated frames and photos, and can fail or disconnect on
-  demand. The tests run everything above the driver against it, with the race
-  detector on.
+  demand. Its frames show a coin on a grid with a cross in the middle, and when
+  magnified, the part that was asked for. The tests run everything above the
+  driver against it, with the race detector on.
 - The correction math is plain Go, tested with known inputs. Clipped, black and zero
   measurements have to return errors, never infinity or NaN.
 - The LibRaw tests generate a small DNG with known values, because a real RAW file is too

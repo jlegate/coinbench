@@ -7,11 +7,28 @@ h1 {
   font-size: 1.25rem;
 }
 
-#live {
-  max-width: 100%;
+/* As wide whatever the size of the camera's frames, which can change with the magnification. */
+#frame {
+  max-width: 66rem;
+  overflow: hidden;
 }
 
-#exposure {
+#live {
+  width: 100%;
+  /* No gap below the picture. "display: block" would show a hidden picture. */
+  vertical-align: top;
+}
+
+#frame.can-magnify {
+  cursor: zoom-in;
+}
+
+#frame.magnified {
+  cursor: crosshair;
+}
+
+#exposure,
+#magnify {
   margin: 1rem 0;
 }
 
@@ -19,6 +36,17 @@ h1 {
   margin-left: 1rem;
 }
 
-#exposure-note {
+#exposure-note,
+#cant-magnify,
+#magnify-note {
   margin: 0.5rem 0 0;
+}
+
+#levels button {
+  margin-right: 0.25rem;
+}
+
+/* Nothing else shows which magnification is on. */
+#levels [aria-pressed="true"] {
+  font-weight: bold;
 }
