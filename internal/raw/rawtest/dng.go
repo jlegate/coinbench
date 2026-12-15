@@ -25,6 +25,10 @@ type Photo struct {
 	Clipped       bool       // an 8 by 8 clipped square in the top left corner
 	Rotated       bool       // tag the file as rotated 90 degrees
 	Swapped       bool       // the camera's green is sRGB's blue, and its blue is green
+
+	// The camera's white balance as multipliers of red, green and blue, all above
+	// 0. Empty means 1, 1, 1.
+	WhiteBalance [3]float64
 }
 
 // Raw returns the sensor value at x, y in the frame. The pattern is RGGB.
@@ -78,6 +82,16 @@ func (p Photo) DNG() []byte {
 		}
 	}
 
+	balance := p.WhiteBalance
+	if balance == ([3]float64{}) {
+		balance = [3]float64{1, 1, 1}
+	}
+	// What white looks like to the camera, so 1 / multiplier.
+	var neutral []uint32
+	for _, v := range balance {
+		neutral = append(neutral, 10000, uint32(math.Round(v*10000)))
+	}
+
 	// TIFF wants the tags in rising order.
 	tags := []struct {
 		id, fieldType uint16
@@ -106,8 +120,8 @@ func (p Photo) DNG() []byte {
 		{50714, typeLong, 1, uint32(Black)},                  // BlackLevel
 		{50717, typeLong, 1, uint32(White)},                  // WhiteLevel
 		{50721, typeSRational, 9, matrix},
-		{50728, typeRational, 3, []uint32{1, 1, 1, 1, 1, 1}}, // AsShotNeutral
-		{50778, typeShort, 1, uint16(21)},                    // CalibrationIlluminant1: D65
+		{50728, typeRational, 3, neutral}, // AsShotNeutral
+		{50778, typeShort, 1, uint16(21)}, // CalibrationIlluminant1: D65
 		// ActiveArea: top, left, bottom, right
 		{50829, typeLong, 4, []uint32{borderTop, borderLeft, uint32(height), uint32(width)}},
 	}
