@@ -203,8 +203,9 @@ func (f *Fake) SetSetting(s Setting, value string) error {
 	return nil
 }
 
-// TakePhoto returns a small RAW file that shows a dark disc on grey. It takes
-// as long as the shutter, or no time for a shutter that doesn't read.
+// TakePhoto returns a small RAW file that shows a dark disc on grey. The grey
+// is 0.4 at 1/13 and twice as bright three places slower, up to clipping. It
+// takes as long as the shutter, or no time for a shutter that doesn't read.
 func (f *Fake) TakePhoto() (Photo, error) {
 	f.mu.Lock()
 	if err := f.check(); err != nil {
@@ -218,7 +219,7 @@ func (f *Fake) TakePhoto() (Photo, error) {
 		time.Sleep(time.Duration(seconds * float64(time.Second)))
 	}
 	return Photo{
-		Data: bytes.Clone(fakePhoto()),
+		Data: bytes.Clone(fakePhoto(shutter)),
 		Ext:  "dng",
 		AF:   af,
 	}, nil
@@ -256,14 +257,36 @@ func (f *Fake) check() error {
 	}
 }
 
-var fakePhoto = sync.OnceValue(func() []byte {
-	return rawtest.Photo{
+// One photo is kept per shutter, made when it is first asked for.
+var fakePhotos = struct {
+	sync.Mutex
+	byShutter map[string][]byte
+}{byShutter: map[string][]byte{}}
+
+func fakePhoto(shutter string) []byte {
+	fakePhotos.Lock()
+	defer fakePhotos.Unlock()
+	if data, ok := fakePhotos.byShutter[shutter]; ok {
+		return data
+	}
+	// Places in the list are exact thirds of a stop, which the names are not.
+	gain := 1.0
+	choices := fakeChoices[Shutter]
+	if i := slices.Index(choices, shutter); i >= 0 {
+		gain = math.Exp2(float64(slices.Index(choices, "1/13")-i) / 3)
+	}
+	level := func(l float64) float64 {
+		return min(l*gain, 1)
+	}
+	data := rawtest.Photo{
 		Width:      518,
 		Height:     346,
-		Background: [3]float64{0.4, 0.4, 0.4},
-		Coin:       [3]float64{0.1, 0.08, 0.05},
+		Background: [3]float64{level(0.4), level(0.4), level(0.4)},
+		Coin:       [3]float64{level(0.1), level(0.08), level(0.05)},
 	}.DNG()
-})
+	fakePhotos.byShutter[shutter] = data
+	return data
+}
 
 // Encoding is slow under the race detector, so each frame is encoded once.
 var fakeFrames [fakeFrameCount]struct {

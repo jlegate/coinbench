@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jlegate/coinbench/internal/camera"
@@ -521,24 +522,33 @@ func capture(t *testing.T, url, id string) {
 	}
 }
 
-// fakePhoto returns the bytes of the fake's photo.
-func fakePhoto(t *testing.T) []byte {
+// fakePhoto returns the bytes of the fake's photo at shutter. The fake waits
+// as long as the shutter, which takes no time in a bubble.
+func fakePhoto(t *testing.T, shutter string) []byte {
 	t.Helper()
-	photo, err := camera.NewFake().TakePhoto()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return photo.Data
+	var data []byte
+	synctest.Test(t, func(t *testing.T) {
+		f := camera.NewFake()
+		if err := f.SetSetting(camera.Shutter, shutter); err != nil {
+			t.Fatal(err)
+		}
+		photo, err := f.TakePhoto()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = photo.Data
+	})
+	return data
 }
 
-func wantPhoto(t *testing.T, path string) {
+func wantPhoto(t *testing.T, path, shutter string) {
 	t.Helper()
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Error(err)
 		return
 	}
-	if !bytes.Equal(got, fakePhoto(t)) {
+	if !bytes.Equal(got, fakePhoto(t, shutter)) {
 		t.Errorf("%s has %d bytes, not the photo's", path, len(got))
 	}
 }
@@ -549,7 +559,7 @@ func TestOut(t *testing.T) {
 	url := c.url(t)
 	waitStatus(t, url, connected)
 	capture(t, url, "1")
-	wantPhoto(t, filepath.Join(out, "1-obverse.dng"))
+	wantPhoto(t, filepath.Join(out, "1-obverse.dng"), "1/13")
 
 	t.Run("by default", func(t *testing.T) {
 		dir := t.TempDir()
@@ -557,7 +567,7 @@ func TestOut(t *testing.T) {
 		url := c.url(t)
 		waitStatus(t, url, connected)
 		capture(t, url, "1")
-		wantPhoto(t, filepath.Join(dir, "photos", "1-obverse.dng"))
+		wantPhoto(t, filepath.Join(dir, "photos", "1-obverse.dng"), "1/13")
 	})
 }
 
@@ -605,7 +615,7 @@ func TestInterruptDuringAPhoto(t *testing.T) {
 	if want := []string{"test: camera closed"}; fmt.Sprint(lines) != fmt.Sprint(want) {
 		t.Errorf("printed %q, want %q", lines, want)
 	}
-	wantPhoto(t, filepath.Join(out, "1-obverse.dng"))
+	wantPhoto(t, filepath.Join(out, "1-obverse.dng"), "15")
 	want := fmt.Sprintf(`201 {"file":"1-obverse.dng","folder":%q} <nil>`, out)
 	if got := <-answered; got != want {
 		t.Errorf("the capture answered %s, want %s", got, want)

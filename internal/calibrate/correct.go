@@ -38,11 +38,8 @@ type Correction struct {
 // Correct works out the correction for a photo taken with p. adjust makes the
 // coin brighter or darker than the profile says, in stops.
 func Correct(p profile.Profile, m Measurement, adjust float64) (Correction, error) {
-	if err := p.Validate(); err != nil {
+	if err := ready(p); err != nil {
 		return Correction{}, err
-	}
-	if p.Target == 0 || p.JPEGLevel == 0 {
-		return Correction{}, errors.New("the profile has no target yet")
 	}
 	if !(adjust >= -MaxAdjust && adjust <= MaxAdjust) { // also when NaN
 		return Correction{}, fmt.Errorf("the adjustment must be from -%d to %d stops", MaxAdjust, MaxAdjust)
@@ -72,4 +69,15 @@ func Correct(p profile.Profile, m Measurement, adjust float64) (Correction, erro
 		}
 	}
 	return c, nil
+}
+
+// ready reports why p can't be used to correct a photo, or nil.
+func ready(p profile.Profile) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if p.Target == 0 || p.JPEGLevel == 0 {
+		return errors.New("the profile has no target yet")
+	}
+	return nil
 }
