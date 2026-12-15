@@ -653,6 +653,31 @@ func TestMagnify(t *testing.T) {
 		wantView(t, d, tt.want)
 	}
 
+	// The places that the page sends for a click, on a sensor of 5184x3456.
+	t.Run("the corner in sensor pixels", func(t *testing.T) {
+		for _, tt := range []struct {
+			x, y float64
+			want string
+		}{
+			{0.5, 0.5, "2074,1382"},
+			{0.31, 0.62, "1089,1797"},
+			{0, 0, "0,0"},
+			{1, 1, "4147,2765"},
+			{0.05, 0.5, "0,1382"},
+			{0.65, 0.35, "2851,864"},
+			{0.475, 0.5, "1944,1382"},
+		} {
+			d := &driver{live: true, zoom: 1, part: camera.WholeFrame, sensor: image.Pt(5184, 3456)}
+			var writes []string
+			err := d.magnify(func(name, value string) error {
+				writes = append(writes, name+"="+value)
+				return nil
+			}, 5, tt.x, tt.y)
+			if want := []string{"eoszoomposition=" + tt.want, "eoszoom=5"}; err != nil || !slices.Equal(writes, want) {
+				t.Errorf("5x at %v,%v: %v, wrote %q, want %q", tt.x, tt.y, err, writes, want)
+			}
+		}
+	})
 	t.Run("not offered", func(t *testing.T) {
 		for _, tt := range []struct {
 			zoom float64

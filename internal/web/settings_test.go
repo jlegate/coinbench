@@ -207,23 +207,38 @@ func (c stuckCamera) LiveViewFrame() ([]byte, error) {
 }
 
 func TestChangeWhileTheCameraIsBusy(t *testing.T) {
+	const busy = `{"error":"the camera is busy"}` + "\n"
+	const magnified = `{"zoom":5,"part":{"x":0.4,"y":0.4,"w":0.2,"h":0.2},"choices":[1,5]}` + "\n"
+	iso := change(camera.ISO, "400")
+	const magnify = `{"zoom":5,"x":0.5,"y":0.5}`
 	for _, tt := range []struct {
 		method      string
+		path        string
+		body        string
 		frameTime   time.Duration
 		wantWait    time.Duration
 		wantCode    int
 		wantBody    string
 		wantChanges string
+		wantZoom    float64
 	}{
-		{"PUT", 2999 * time.Millisecond, 2999 * time.Millisecond, http.StatusNoContent, "", "iso=400"},
-		{"PUT", 3001 * time.Millisecond, 3 * time.Second, http.StatusServiceUnavailable, `{"error":"the camera is busy"}` + "\n", ""},
-		{"GET", 3001 * time.Millisecond, 3 * time.Second, http.StatusServiceUnavailable, `{"error":"the camera is busy"}` + "\n", ""},
+		{"PUT", "/api/settings", iso, 2999 * time.Millisecond, 2999 * time.Millisecond, http.StatusNoContent, "", "iso=400", 1},
+		{"PUT", "/api/settings", iso, 3001 * time.Millisecond, 3 * time.Second, http.StatusServiceUnavailable, busy, "", 1},
+		{"GET", "/api/settings", "", 3001 * time.Millisecond, 3 * time.Second, http.StatusServiceUnavailable, busy, "", 1},
+		{"PUT", "/api/magnification", magnify, 2999 * time.Millisecond, 2999 * time.Millisecond, http.StatusOK, magnified, "", 5},
+		{"PUT", "/api/magnification", magnify, 3001 * time.Millisecond, 3 * time.Second, http.StatusServiceUnavailable, busy, "", 1},
+		{"GET", "/api/magnification", "", 3001 * time.Millisecond, 3 * time.Second, http.StatusServiceUnavailable, busy, "", 1},
 	} {
-		t.Run(tt.method+" "+tt.frameTime.String(), func(t *testing.T) {
+		t.Run(tt.method+" "+tt.path+" "+tt.frameTime.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cam := stuckCamera{
 					testCamera: newTestCamera(),
 					frameTime:  tt.frameTime,
+				}
+				// The fake turns live view on with its first frame, which a
+				// stuckCamera doesn't ask it for.
+				if _, err := cam.Fake.LiveViewFrame(); err != nil {
+					t.Fatal(err)
 				}
 				sess := newSession(t, func() (camera.Camera, error) { return cam, nil })
 				synctest.Wait()
@@ -238,7 +253,7 @@ func TestChangeWhileTheCameraIsBusy(t *testing.T) {
 				// Without a network, as synctest's clock needs that.
 				began := time.Now()
 				answer := httptest.NewRecorder()
-				request := httptest.NewRequest(tt.method, "/api/settings", strings.NewReader(change(camera.ISO, "400")))
+				request := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
 				New(sess).routes().ServeHTTP(answer, request)
 				if answer.Code != tt.wantCode || answer.Body.String() != tt.wantBody {
 					t.Errorf("got %d %s, want %d %s", answer.Code, answer.Body, tt.wantCode, tt.wantBody)
@@ -249,6 +264,9 @@ func TestChangeWhileTheCameraIsBusy(t *testing.T) {
 				// A change that was answered with "busy" never runs later.
 				time.Sleep(10 * time.Second)
 				cam.wantCalls(t, 0, tt.wantChanges)
+				if zoom, _ := cam.Magnification(); zoom != tt.wantZoom {
+					t.Errorf("the camera is at %vx, want %vx", zoom, tt.wantZoom)
+				}
 			})
 		})
 	}

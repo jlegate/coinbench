@@ -254,6 +254,8 @@ func TestRoutes(t *testing.T) {
 		{"POST", "/api/status", http.StatusMethodNotAllowed, ""},
 		{"POST", "/api/settings", http.StatusMethodNotAllowed, ""},
 		{"DELETE", "/api/settings", http.StatusMethodNotAllowed, ""},
+		{"POST", "/api/magnification", http.StatusMethodNotAllowed, ""},
+		{"DELETE", "/api/magnification", http.StatusMethodNotAllowed, ""},
 	} {
 		resp, body := ts.do(t, tt.method, tt.path, nil)
 		if resp.StatusCode != tt.want {
