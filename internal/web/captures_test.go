@@ -18,10 +18,11 @@ import (
 	"time"
 
 	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/profile"
 )
 
-// photoCamera is a testCamera whose photos the test controls. Its photo n
-// holds the bytes "photo n".
+// photoCamera is a testCamera whose photos the test controls. Without data, its
+// photo n holds the bytes "photo n", which is no RAW file.
 type photoCamera struct {
 	*testCamera
 	photoMu  sync.Mutex
@@ -29,7 +30,12 @@ type photoCamera struct {
 	hold     chan struct{} // a photo waits until it is closed
 	during   func()        // runs in the middle of each photo
 	failWith error         // what the photo returns
+	data     []byte
+	ext      string // dng if empty
 }
+
+// notRAW is why a photo without data gets no JPEG.
+const notRAW = "the photo can't be read as a RAW file: raw: Input/output error"
 
 func newPhotoCamera() *photoCamera {
 	return &photoCamera{testCamera: newTestCamera()}
@@ -43,6 +49,7 @@ func (c *photoCamera) TakePhoto() (camera.Photo, error) {
 	c.photoMu.Lock()
 	c.shutters = append(c.shutters, shutter)
 	n, hold, during, fail := len(c.shutters), c.hold, c.during, c.failWith
+	data, ext := c.data, c.ext
 	c.photoMu.Unlock()
 
 	if during != nil {
@@ -54,9 +61,15 @@ func (c *photoCamera) TakePhoto() (camera.Photo, error) {
 	if fail != nil {
 		return camera.Photo{}, fail
 	}
+	if data == nil {
+		data = fmt.Appendf(nil, "photo %d", n)
+	}
+	if ext == "" {
+		ext = "dng"
+	}
 	return camera.Photo{
-		Data: fmt.Appendf(nil, "photo %d", n),
-		Ext:  "dng",
+		Data: data,
+		Ext:  ext,
 	}, nil
 }
 
@@ -109,6 +122,14 @@ type answer struct {
 	File    string `json:"file"`
 	Folder  string `json:"folder"`
 	AF      bool   `json:"af"`
+
+	Profile       string   `json:"profile"`
+	JPEG          string   `json:"jpeg"`
+	WhiteBalance  string   `json:"whiteBalance"`
+	ExposureError *float64 `json:"exposureError"`
+	Large         bool     `json:"large"`
+	Clipped       bool     `json:"clipped"`
+	JPEGError     string   `json:"jpegError"`
 }
 
 func decodeAnswer(t *testing.T, code int, body string) answer {
@@ -133,10 +154,11 @@ func captureOf(id, side string, replace bool) string {
 	return fmt.Sprintf(`{"id":%q,"side":%q,"replace":%v}`, id, side, replace)
 }
 
-// wantSaved checks a 201 for file and that the file holds data.
+// wantSaved checks a 201 for file and that the file holds data, which is no RAW
+// file, so there is no JPEG.
 func (ts *testServer) wantSaved(t *testing.T, a answer, file, data string) {
 	t.Helper()
-	want := fmt.Sprintf(`{"file":%q,"folder":%q}`, file, ts.dir)
+	want := fmt.Sprintf(`{"file":%q,"folder":%q,"jpegError":%q}`, file, ts.dir, notRAW)
 	if a.code != http.StatusCreated || a.body != want {
 		t.Errorf("got %d %s, want 201 %s", a.code, a.body, want)
 	}
@@ -595,12 +617,12 @@ func TestCaptureAF(t *testing.T) {
 	ts := startConnected(t, fake)
 	fake.SetAF(true)
 	a := ts.capture(t, captureOf("1", "obverse", false))
-	if want := fmt.Sprintf(`{"file":"1-obverse.dng","folder":%q,"af":true}`, ts.dir); a.code != http.StatusCreated || a.body != want {
+	if want := fmt.Sprintf(`{"file":"1-obverse.dng","folder":%q,"af":true,"jpeg":"1-obverse.jpg","whiteBalance":"camera"}`, ts.dir); a.code != http.StatusCreated || a.body != want {
 		t.Errorf("on AF: got %d %s, want 201 %s", a.code, a.body, want)
 	}
 	fake.SetAF(false)
 	a = ts.capture(t, captureOf("2", "obverse", false))
-	if want := fmt.Sprintf(`{"file":"2-obverse.dng","folder":%q}`, ts.dir); a.code != http.StatusCreated || a.body != want {
+	if want := fmt.Sprintf(`{"file":"2-obverse.dng","folder":%q,"jpeg":"2-obverse.jpg","whiteBalance":"camera"}`, ts.dir); a.code != http.StatusCreated || a.body != want {
 		t.Errorf("on MF: got %d %s, want 201 %s", a.code, a.body, want)
 	}
 }
@@ -663,7 +685,7 @@ func startBusy(t *testing.T, frameTime time.Duration) (*photoCamera, *Server) {
 	}
 	t.Cleanup(viewer.Close)
 	synctest.Wait()
-	return cam, New(sess, t.TempDir())
+	return cam, New(sess, t.TempDir(), profile.Store{}, nil)
 }
 
 func TestCaptureWhileTheCameraIsBusy(t *testing.T) {
@@ -729,7 +751,7 @@ func TestSettingsDuringALongPhoto(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer viewer.Close()
-		server := New(sess, t.TempDir())
+		server := New(sess, t.TempDir(), profile.Store{}, nil)
 		send := func(method, path, body string) *httptest.ResponseRecorder {
 			w := httptest.NewRecorder()
 			server.routes().ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))

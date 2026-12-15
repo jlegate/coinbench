@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"image"
 	"image/jpeg"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,6 +185,91 @@ func TestDecodeDamagedPixels(t *testing.T) {
 		0xff, 0xda, 0, 8, 1, 1, 0, 1, 0, 0, // the values follow
 	})
 	wantError(t, d, "Corrupted data")
+}
+
+func TestWhiteBalance(t *testing.T) {
+	with := func(red, green, blue float64) []byte {
+		p := photo
+		p.WhiteBalance = [3]float64{red, green, blue}
+		return p.DNG()
+	}
+	// The first number of AsShotNeutral, red's, becomes 0.
+	zero := photo.DNG()
+	at := binary.LittleEndian.Uint32(tag(t, zero, 50728)[8:])
+	clear(zero[at:][:4])
+	// A tag that LibRaw doesn't know, in its place.
+	missing := photo.DNG()
+	binary.LittleEndian.PutUint16(tag(t, missing, 50728), 50729)
+
+	tests := []struct {
+		name      string
+		data      []byte
+		red, blue float64
+		ok        bool
+	}{
+		{"red 2, blue 1.5", with(2, 1, 1.5), 2, 1.5, true},
+		{"green is not 1", with(4, 2, 3), 2, 1.5, true},
+		{"neutral", photo.DNG(), 1, 1, true},
+		{"no white balance", missing, 0, 0, false},
+		{"a zero", zero, 0, 0, false},
+		{"red is too large", with(101, 1, 1), 0, 0, false},
+		{"red is too small", with(0.5, 100, 100), 0, 0, false},
+		{"blue is too large", with(1, 1, 101), 0, 0, false},
+		{"blue is too small", with(100, 100, 0.5), 0, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := mustDecode(t, tt.data)
+			t.Logf("LibRaw has %v", m.balance)
+			red, blue, ok := m.WhiteBalance()
+			if math.Abs(red-tt.red) > 0.001 || math.Abs(blue-tt.blue) > 0.001 || ok != tt.ok {
+				t.Errorf("got %v, %v, %v, want %v, %v, %v", red, blue, ok, tt.red, tt.blue, tt.ok)
+			}
+		})
+	}
+}
+
+// LibRaw reports a missing white balance as 0, 1, 0. Nothing says that it can't
+// report these.
+func TestWhiteBalanceBadValues(t *testing.T) {
+	for _, balance := range [][3]float64{
+		{1, 0, 1},
+		{0, 0, 0},
+		{-2, -1, -1.5},
+		{-2, 1, 1.5},
+		{math.NaN(), 1, 1},
+		{1, math.NaN(), 1},
+		{1, 1, math.NaN()},
+		{math.Inf(1), 1, 1},
+		{1, math.Inf(1), 1},
+		{1, 1, math.Inf(1)},
+	} {
+		m := Image{balance: balance}
+		if red, blue, ok := m.WhiteBalance(); red != 0 || blue != 0 || ok {
+			t.Errorf("%v: got %v, %v, %v, want 0, 0, false", balance, red, blue, ok)
+		}
+	}
+}
+
+// TestRealPhotoWhiteBalance needs a photo from a real camera in COINBENCH_CR2. It
+// logs the white balance, to compare with what exiftool says.
+func TestRealPhotoWhiteBalance(t *testing.T) {
+	files := filepath.SplitList(os.Getenv("COINBENCH_CR2"))
+	if len(files) == 0 {
+		t.Skip("COINBENCH_CR2 is not set")
+	}
+	for _, file := range files {
+		d, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := mustDecode(t, d)
+		red, blue, ok := m.WhiteBalance()
+		t.Logf("%s: red %.6f, blue %.6f, from %v", filepath.Base(file), red, blue, m.balance)
+		if !ok {
+			t.Errorf("%s has no white balance", file)
+		}
+	}
 }
 
 func TestCloseTwice(t *testing.T) {

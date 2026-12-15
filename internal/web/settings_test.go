@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/profile"
 )
 
 // testCamera is the fake with settings that the test can change, and with
@@ -255,7 +256,7 @@ func TestChangeWhileTheCameraIsBusy(t *testing.T) {
 				began := time.Now()
 				answer := httptest.NewRecorder()
 				request := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
-				New(sess, t.TempDir()).routes().ServeHTTP(answer, request)
+				New(sess, t.TempDir(), profile.Store{}, nil).routes().ServeHTTP(answer, request)
 				if answer.Code != tt.wantCode || answer.Body.String() != tt.wantBody {
 					t.Errorf("got %d %s, want %d %s", answer.Code, answer.Body, tt.wantCode, tt.wantBody)
 				}
@@ -321,7 +322,7 @@ func TestSettingsSlowShutters(t *testing.T) {
 			synctest.Wait()
 			began := time.Now()
 			w := httptest.NewRecorder()
-			New(sess, t.TempDir()).routes().ServeHTTP(w, httptest.NewRequest("POST", "/api/captures", strings.NewReader(captureOf("1", "obverse", false))))
+			New(sess, t.TempDir(), profile.Store{}, nil).routes().ServeHTTP(w, httptest.NewRequest("POST", "/api/captures", strings.NewReader(captureOf("1", "obverse", false))))
 			if w.Code != http.StatusCreated {
 				t.Errorf("got %d %s, want 201", w.Code, w.Body)
 			}
