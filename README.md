@@ -3,8 +3,8 @@
 Consistent, color-accurate coin photos from a copy stand and a DSLR.
 
 > **Status:** early. So far it shows the camera's live view in a browser, magnifies
-> it and sets the exposure, see [Running it](#running-it). Everything else on this
-> page is still planned.
+> it, sets the exposure and takes RAW photos, see [Running it](#running-it). Everything
+> else on this page is still planned.
 
 Photographing one coin well is hard. Photographing hundreds so that they all
 match is harder: the light drifts, white balance wanders, and every shiny or
@@ -70,6 +70,15 @@ of that needs the mode dial on M, and the page says so when it isn't.
 
 Click on the picture to magnify that spot, and click again to move there. The buttons above
 the picture go back to the whole frame, or magnify further.
+
+To take a photo, type the coin's id in the box "Photo", choose the side and press
+`Take photo`, or Enter in the id field. The RAW file is saved as `<id>-obverse` or
+`<id>-reverse` with the camera's own ending, such as `.cr2`, in the folder that `-out`
+names. By default that is `photos` in the folder that coinbench was started in. If the
+photo is there already, the page asks whether to replace it. While a photo is taken, the
+exposure and magnification controls are greyed on every open page. While the shutter is
+slower than 1 s, a note beside the button says so, and the photo is still taken. Ctrl-C
+during a photo lets it finish and saves it first.
 
 You can start coinbench before the camera is on. While there is no camera, the page says
 `No camera` and why, and coinbench keeps looking for it every few seconds. The same goes
