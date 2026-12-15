@@ -35,6 +35,27 @@
     <p id="cant-magnify" hidden>coinbench can't magnify live view on this camera.</p>
     <p id="magnify-note" role="status"></p>
   </fieldset>
+  <form id="photo-form">
+    <fieldset id="photo" hidden>
+      <legend>Photo</legend>
+      <label for="coin-id">Coin id</label>
+      <input id="coin-id" autocomplete="off">
+      <fieldset id="side">
+        <legend>Side</legend>
+        <label><input type="radio" name="side" value="obverse" checked> Obverse</label>
+        <label><input type="radio" name="side" value="reverse"> Reverse</label>
+      </fieldset>
+      <button id="take-photo" aria-describedby="slow-note">Take photo</button>
+      <span id="slow-note" role="status"></span>
+      <p id="question" hidden>
+        <span id="question-text"></span>
+        <button id="replace" type="button" aria-describedby="question-text">Replace it</button>
+        <button id="keep" type="button" aria-describedby="question-text">Keep it</button>
+      </p>
+    </fieldset>
+    <!-- Outside the box, as the box hides when coinbench or the camera goes away. -->
+    <p id="photo-note" role="status"></p>
+  </form>
   <!-- Clips the picture when the page enlarges it. -->
   <div id="frame"><img id="live" alt="Live view" hidden></div>
   <p id="paused" hidden>Live view is paused. <button id="start" type="button">Start live view</button></p>
