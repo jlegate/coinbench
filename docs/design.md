@@ -517,7 +517,7 @@ coinbench then updates the photo record. It never changes the RAW file.
 The page has live view, exposure controls, magnification, profile, coin id, side,
 per-coin adjustment and a capture button. It also lists saved photos, for making JPEGs
 later. Next to the magnified view is a number that rises as the picture gets
-sharper. To focus, move the camera until the number peaks.
+sharper, and the best value so far. To focus, move the camera until the number peaks.
 
 | Endpoint | Does |
 |---|---|
@@ -525,6 +525,7 @@ sharper. To focus, move the camera until the number peaks.
 | `GET /live.mjpg` | Live view as MJPEG |
 | `GET`, `PUT /api/settings` | Exposure settings and the allowed choices |
 | `GET`, `PUT /api/magnification` | What live view shows, and changing it |
+| `GET /api/sharpness` | How sharp the newest frame of the page's stream is |
 | `POST /api/captures` | Take a photo |
 | `POST`, `DELETE /api/highlights` | Start or cancel a highlight check |
 | `GET /api/photos` | List saved photos |
@@ -596,6 +597,34 @@ as it is. Once a page has read the view, its buttons don't move the camera away 
 another page has put it. Before that read, they can move it back to where this page last
 had it. The picture has the same width at every magnification, whatever size the camera's
 frames have.
+
+The sharpness number is the mean square of the Laplacian of the frame's grey picture: higher
+is sharper. It only compares within one view of one scene, not across coins, lights or
+exposures. The page asks for it about three times a second and shows the mean of the last
+three new frames, with the highest such mean as `best`. The best starts over when the page
+opens a new stream, when the view or the magnification changes, also between the camera's
+highest level and the page's doubled one, when the shown half moves at the doubled level,
+when the camera has taken a new ISO, shutter or aperture, and with the button `Reset best`.
+After a change of the view or the exposure the page ignores every frame of the next second,
+since the camera can still send one of the old view. A photo does not start the best over,
+but no frame counts during it or in the second after it, for the same reason. If three
+answers in a row bring no new frame, as during a photo, the line says `not read` and keeps
+the best until frames come again. The number is not announced by itself: a screen reader
+user reads the line when they want it. With the checkbox `Read sharpness aloud` ticked, a
+screen reader reads the line every few seconds while it changes. A change smaller than one
+step of the last digit isn't read, so a steady picture stays quiet, and neither is `not
+read` in the second after a change. `Reset best` and the checkbox ask the camera for
+nothing, so they stay usable during a photo. Nothing is read aloud during a photo or in the
+second after it.
+
+`GET /api/sharpness?stream=ID` answers `{"sharpness": 41.2, "frame": 812}`, the score of
+the newest frame of that stream and the frame's number in it, from 1. The same `frame`
+twice means that no new frame came. With `x`, `y`, `w` and `h`, in fractions of the frame
+with `x` and `y` its top left corner, it scores only that part. The page sends them only at
+its doubled level, for the half that the picture shows. Some but not all of the four, one
+that is not a number, or a part outside the frame or under 3 pixels returns 400. A stream
+that isn't open or has had no frame yet returns 404, and a frame that can't be read 500. It
+never asks the camera, so it answers at once while the camera is busy.
 
 The box "Photo", between the magnification and the picture, has the coin id, obverse or
 reverse, and `Take photo`. Enter in the id field takes the photo too. The id and the side
