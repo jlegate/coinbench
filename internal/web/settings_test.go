@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -270,4 +271,63 @@ func TestChangeWhileTheCameraIsBusy(t *testing.T) {
 			})
 		})
 	}
+}
+
+// settingsOf reads the settings and fails the test on anything but 200.
+func (ts *testServer) settingsOf(t *testing.T) (map[camera.Setting]setting, string) {
+	t.Helper()
+	resp, body := ts.do(t, "GET", "/api/settings", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d %s, want 200", resp.StatusCode, body)
+	}
+	var all map[camera.Setting]setting
+	if err := json.Unmarshal([]byte(body), &all); err != nil {
+		t.Fatal(err)
+	}
+	return all, body
+}
+
+func TestSettingsSlowShutters(t *testing.T) {
+	all, _ := startConnected(t, camera.NewFake()).settingsOf(t)
+	want := strings.Fields("30 25 20 15 13 10.3 8 6.3 5 4 3.2 2.5 2 1.6 1.3")
+	if got := all[camera.Shutter].Slow; !slices.Equal(got, want) {
+		t.Errorf("the fake's slow shutters are %q, want %q", got, want)
+	}
+	// 100 and 8 would read as slower than 1 s.
+	for _, name := range []camera.Setting{camera.ISO, camera.Aperture} {
+		if got := all[name].Slow; got != nil {
+			t.Errorf("the %s has slow %q, want none", name, got)
+		}
+	}
+
+	odd := newTestCamera()
+	odd.settings[camera.Shutter] = offers("1/13", "30 odd 1/13")
+	all, _ = startConnected(t, odd).settingsOf(t)
+	if got := all[camera.Shutter].Slow; !slices.Equal(got, []string{"30"}) {
+		t.Errorf("with a name that doesn't read the slow shutters are %q, want only 30", got)
+	}
+
+	if _, body := startConnected(t, newBulbCamera()).settingsOf(t); strings.Contains(body, "slow") {
+		t.Errorf("without slow shutters the answer is %s, want no slow in it", body)
+	}
+
+	t.Run("a photo at 30", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := camera.NewFake()
+			if err := fake.SetSetting(camera.Shutter, "30"); err != nil {
+				t.Fatal(err)
+			}
+			sess := newSession(t, func() (camera.Camera, error) { return fake, nil })
+			synctest.Wait()
+			began := time.Now()
+			w := httptest.NewRecorder()
+			New(sess, t.TempDir()).routes().ServeHTTP(w, httptest.NewRequest("POST", "/api/captures", strings.NewReader(captureOf("1", "obverse", false))))
+			if w.Code != http.StatusCreated {
+				t.Errorf("got %d %s, want 201", w.Code, w.Body)
+			}
+			if took := time.Since(began); took != 30*time.Second {
+				t.Errorf("the photo took %v, want 30s", took)
+			}
+		})
+	})
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"image/jpeg"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -50,6 +52,10 @@ var opens = map[string]func() (camera.Camera, error){
 	"slow": func() (camera.Camera, error) {
 		return slow{loud{camera.NewFake()}}, nil
 	},
+	// A camera whose photo never ends.
+	"stuckphoto": func() (camera.Camera, error) {
+		return stuckPhoto{loud{camera.NewFake()}}, nil
+	},
 	// Like a camera that has stopped answering.
 	"stuck": func() (camera.Camera, error) {
 		time.Sleep(time.Minute)
@@ -81,6 +87,15 @@ func (c slow) Close() error {
 	return c.loud.Close()
 }
 
+type stuckPhoto struct {
+	loud
+}
+
+func (c stuckPhoto) TakePhoto() (camera.Photo, error) {
+	fmt.Fprintln(os.Stderr, "test: photo started")
+	select {}
+}
+
 func TestMain(m *testing.M) {
 	name, child := os.LookupEnv(openEnv)
 	if !child {
@@ -90,6 +105,9 @@ func TestMain(m *testing.M) {
 	if !ok {
 		fmt.Fprintf(os.Stderr, "test: there is no open %q\n", name)
 		os.Exit(3)
+	}
+	if name == "stuckphoto" {
+		jobGrace = 2 * time.Second
 	}
 	os.Exit(run(os.Args[1:], open))
 }
@@ -103,11 +121,18 @@ type child struct {
 
 func start(t *testing.T, open string, args ...string) *child {
 	t.Helper()
+	return startIn(t, "", open, args...)
+}
+
+// startIn starts the command in the folder dir, or in the test's for "".
+func startIn(t *testing.T, dir, open string, args ...string) *child {
+	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(self, args...)
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), openEnv+"="+open)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -138,6 +163,11 @@ func start(t *testing.T, open string, args ...string) *child {
 
 // line returns the next line that the command prints.
 func (c *child) line(t *testing.T) string {
+	t.Helper()
+	return c.lineWithin(t, patience)
+}
+
+func (c *child) lineWithin(t *testing.T, patience time.Duration) string {
 	t.Helper()
 	select {
 	case line, ok := <-c.lines:
@@ -257,6 +287,7 @@ func TestBadFlags(t *testing.T) {
 		{[]string{"-fake=maybe"}, `invalid boolean value "maybe" for -fake: parse error`, "exit status 2"},
 		{[]string{"-port", "0", "fake"}, `coinbench: unexpected argument "fake"`, "exit status 2"},
 		{[]string{"-port", "0", "-fake", "8081"}, `coinbench: unexpected argument "8081"`, "exit status 2"},
+		{[]string{"-port", "0", "-out", ""}, "coinbench: -out is empty", "exit status 2"},
 		{[]string{"-port", "65536"}, "coinbench: listen tcp: address 65536: invalid port", "exit status 1"},
 		{[]string{"-port", "-1"}, "coinbench: listen tcp: address -1: invalid port", "exit status 1"},
 	}
@@ -461,5 +492,155 @@ func TestClosedOutput(t *testing.T) {
 	c.signal(t, syscall.SIGINT)
 	if _, end := c.end(t); end != "exit status 0" {
 		t.Errorf("ended with %q, want exit status 0", end)
+	}
+}
+
+const connected = `{"camera":{"connected":true,"model":"Fake camera"}}`
+
+// post sends body to path and returns the status and the answer. Without a
+// timeout, as a photo can take long.
+func post(url, path, method, body string) (int, string, error) {
+	req, err := http.NewRequest(method, url+path, strings.NewReader(body))
+	if err != nil {
+		return 0, "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	answer, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, strings.TrimSpace(string(answer)), err
+}
+
+func capture(t *testing.T, url, id string) {
+	t.Helper()
+	code, answer, err := post(url, "api/captures", "POST", fmt.Sprintf(`{"id":%q,"side":"obverse"}`, id))
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("the capture answered %d %s, %v", code, answer, err)
+	}
+}
+
+// fakePhoto returns the bytes of the fake's photo.
+func fakePhoto(t *testing.T) []byte {
+	t.Helper()
+	photo, err := camera.NewFake().TakePhoto()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return photo.Data
+}
+
+func wantPhoto(t *testing.T, path string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	if !bytes.Equal(got, fakePhoto(t)) {
+		t.Errorf("%s has %d bytes, not the photo's", path, len(got))
+	}
+}
+
+func TestOut(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "coins")
+	c := start(t, "loud", "-port", "0", "-out", out)
+	url := c.url(t)
+	waitStatus(t, url, connected)
+	capture(t, url, "1")
+	wantPhoto(t, filepath.Join(out, "1-obverse.dng"))
+
+	t.Run("by default", func(t *testing.T) {
+		dir := t.TempDir()
+		c := startIn(t, dir, "loud", "-port", "0")
+		url := c.url(t)
+		waitStatus(t, url, connected)
+		capture(t, url, "1")
+		wantPhoto(t, filepath.Join(dir, "photos", "1-obverse.dng"))
+	})
+}
+
+func TestInterruptDuringAPhoto(t *testing.T) {
+	out := t.TempDir()
+	c := start(t, "loud", "-port", "0", "-out", out)
+	url := c.url(t)
+	if line := c.line(t); line != "test: camera opened" {
+		t.Fatalf("printed %q, want the camera opened", line)
+	}
+	waitStatus(t, url, connected)
+	if code, answer, err := post(url, "api/settings", "PUT", `{"setting":"shutter","value":"15"}`); err != nil || code != http.StatusNoContent {
+		t.Fatalf("setting the shutter answered %d %s, %v", code, answer, err)
+	}
+	sent := time.Now()
+	answered := make(chan string, 1)
+	go func() {
+		code, answer, err := post(url, "api/captures", "POST", `{"id":"1","side":"obverse"}`)
+		answered <- fmt.Sprint(code, " ", answer, " ", err)
+	}()
+	waitStatus(t, url, `{"camera":{"connected":true,"model":"Fake camera"},"running":"capture"}`)
+
+	time.Sleep(time.Until(sent.Add(time.Second)))
+	interrupted := time.Now()
+	c.signal(t, syscall.SIGINT)
+	if line := c.line(t); line != "coinbench: waiting for the photo, then closing the camera" {
+		t.Fatalf("printed %q, want it to wait for the photo", line)
+	}
+	if took := time.Since(interrupted); took > 2*time.Second {
+		t.Errorf("it took %v to say so", took)
+	}
+	// Not taken, whether the port is closed already or not.
+	code, answer, err := post(url, "api/captures", "POST", `{"id":"2","side":"obverse"}`)
+	if err == nil && code == http.StatusCreated {
+		t.Errorf("a capture after Ctrl-C answered %d %s", code, answer)
+	}
+	// After the prompt would come without the wait.
+	time.Sleep(time.Until(sent.Add(13 * time.Second)))
+	c.signal(t, syscall.SIGINT)
+
+	lines, end := c.end(t)
+	if end != "exit status 0" {
+		t.Errorf("ended with %q, want exit status 0", end)
+	}
+	if want := []string{"test: camera closed"}; fmt.Sprint(lines) != fmt.Sprint(want) {
+		t.Errorf("printed %q, want %q", lines, want)
+	}
+	wantPhoto(t, filepath.Join(out, "1-obverse.dng"))
+	want := fmt.Sprintf(`201 {"file":"1-obverse.dng","folder":%q} <nil>`, out)
+	if got := <-answered; got != want {
+		t.Errorf("the capture answered %s, want %s", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(out, "2-obverse.dng")); !os.IsNotExist(err) {
+		t.Errorf("the capture after Ctrl-C was taken: %v", err)
+	}
+}
+
+func TestInterruptDuringAStuckPhoto(t *testing.T) {
+	c := start(t, "stuckphoto", "-port", "0", "-out", t.TempDir())
+	url := c.url(t)
+	waitStatus(t, url, connected)
+	go post(url, "api/captures", "POST", `{"id":"1","side":"obverse"}`)
+	// Not the status, which says running before the photo has started.
+	if line := c.line(t); line != "test: photo started" {
+		t.Fatalf("printed %q, want the photo started", line)
+	}
+
+	first := time.Now()
+	c.signal(t, syscall.SIGINT)
+	if line := c.line(t); line != "coinbench: waiting for the photo, then closing the camera" {
+		t.Fatalf("printed %q, want it to wait for the photo", line)
+	}
+	c.signal(t, syscall.SIGINT)
+	want := "coinbench: the camera does not answer, press Ctrl-C again to quit without closing it"
+	if line := c.lineWithin(t, 2*patience); line != want {
+		t.Fatalf("printed %q, want %q", line, want)
+	}
+	// 2 s for the photo, 5 s for the camera.
+	if waited := time.Since(first); waited < 7*time.Second || waited > 9*time.Second {
+		t.Errorf("the prompt came after %v, want 7 s", waited)
+	}
+	c.signal(t, syscall.SIGINT)
+	if lines, end := c.end(t); end != "signal: interrupt" || len(lines) != 0 {
+		t.Errorf("ended with %q after printing %q, want signal: interrupt and nothing", end, lines)
 	}
 }
