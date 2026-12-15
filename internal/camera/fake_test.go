@@ -237,6 +237,7 @@ func TestFakeConcurrentUse(t *testing.T) {
 	loop(func() { f.SetMagnification(5, 0.5, 0.5) })
 	loop(func() { f.Magnification() })
 	loop(func() { f.TakePhoto() })
+	loop(func() { f.Defocus(2) })
 	for range 3 {
 		readFrame(t, f)
 	}
@@ -633,5 +634,145 @@ func TestFakePhotoTakesAsLongAsTheShutter(t *testing.T) {
 			t.Errorf("LiveView() took %v during the photo", took)
 		}
 		<-done
+	})
+}
+
+// shadeAt returns how bright frame is at x, y.
+func shadeAt(t *testing.T, frame []byte, x, y int) int {
+	t.Helper()
+	img, err := jpeg.Decode(bytes.NewReader(frame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _, _, _ := img.At(x, y).RGBA()
+	return int(r >> 8)
+}
+
+// cycle reads 16 frames, which all differ.
+func cycle(t *testing.T, f *Fake) [][]byte {
+	t.Helper()
+	var frames [][]byte
+	seen := map[string]bool{}
+	for i := range fakeFrameCount {
+		frame := readFrame(t, f)
+		if seen[string(frame)] {
+			t.Errorf("frame %d came up before", i)
+		}
+		seen[string(frame)] = true
+		frames = append(frames, frame)
+	}
+	return frames
+}
+
+func TestFakeDefocus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := NewFake()
+		sharp := cycle(t, f)
+
+		// Frame 0 has the bar from 0 to 66 across. The lines at 0.3 start at
+		// 316 across and 211 down. Background is around them.
+		const barEdge, across, down = 66, 316, 211
+		f.Defocus(2)
+		blurred := cycle(t, f)
+		for i, frame := range blurred {
+			if bytes.Equal(frame, sharp[i]) {
+				t.Errorf("frame %d is not blurred", i)
+			}
+		}
+		// Blurred, the pixel beside each edge gets some of the other side.
+		for _, tt := range []struct {
+			name      string
+			x, y      int
+			low, high int
+		}{
+			{"left of a line", across - 1, 150, line, background},
+			{"above a line", 150, down - 1, line, background},
+			{"beside the bar", barEdge, 150, background, 255},
+		} {
+			if got := shadeAt(t, sharp[0], tt.x, tt.y); got < background-8 || got > background+8 {
+				t.Errorf("sharp, %s: the shade is %d, want %d", tt.name, got, background)
+			}
+			if got := shadeAt(t, blurred[0], tt.x, tt.y); got < tt.low+10 || got > tt.high-10 {
+				t.Errorf("blurred, %s: the shade is %d, want well between %d and %d", tt.name, got, tt.low, tt.high)
+			}
+		}
+		img, err := jpeg.Decode(bytes.NewReader(blurred[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size := img.Bounds().Size(); size.X != 1056 || size.Y != 704 {
+			t.Errorf("a blurred frame is %v, want 1056x704", size)
+		}
+
+		// The caller owns a blurred frame, and it comes again after 16.
+		want := bytes.Clone(blurred[0])
+		clear(blurred[0])
+		if got := cycle(t, f); !bytes.Equal(got[0], want) {
+			t.Error("the first blurred frame was different the second time around")
+		}
+
+		f.Defocus(0)
+		for i, frame := range cycle(t, f) {
+			if !bytes.Equal(frame, sharp[i]) {
+				t.Errorf("frame %d is not sharp again", i)
+			}
+		}
+
+		// A blurred frame is slow to make, so from here on the test reads few.
+		f.Defocus(4)
+		if frame := readFrame(t, f); bytes.Equal(frame, want) || bytes.Equal(frame, sharp[0]) {
+			t.Error("frame 0 at 4 steps is the same as at 2 or 0")
+		}
+
+		// Magnified: the same part, blurred. Two new fakes read in step, so
+		// their frames show the bar in the same place. The lines there are 20
+		// pixels wide, so their middles keep their shade.
+		magnify := func(steps int) *Fake {
+			g := NewFake()
+			readFrame(t, g)
+			if err := g.SetMagnification(5, 0.55, 0.55); err != nil {
+				t.Fatal(err)
+			}
+			g.Defocus(steps)
+			return g
+		}
+		still, blurry := magnify(0), magnify(2)
+		if bytes.Equal(readFrame(t, still), readFrame(t, blurry)) {
+			t.Error("a magnified frame is not blurred")
+		}
+		places := [][2]float64{{0.5, 0.5}, {0.26, 0.4}, {0.4, 0.26}, {0.9, 0.9}}
+		wantShades(t, "blurred at 5x", shades(t, blurry, 1024, 680, places...), coin, line, line, coin)
+	})
+}
+
+func TestFakeDefocusNegative(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := NewFake()
+		sharp := cycle(t, f)
+		f.Defocus(-1)
+		for i, frame := range cycle(t, f) {
+			if !bytes.Equal(frame, sharp[i]) {
+				t.Errorf("frame %d is not sharp after Defocus(-1)", i)
+			}
+		}
+
+		// The sharp frames are shared, but the blur is not.
+		f.Defocus(3)
+		readFrame(t, f)
+		other := NewFake()
+		for i, frame := range cycle(t, other) {
+			if !bytes.Equal(frame, sharp[i]) {
+				t.Errorf("frame %d of a second fake is blurred", i)
+			}
+		}
+
+		f.Disconnect()
+		f.Defocus(2)
+		wantErrors(t, f, ErrDisconnected)
+		if err := other.Close(); err != nil {
+			t.Fatal(err)
+		}
+		other.Defocus(2)
+		wantErrors(t, other, ErrClosed)
 	})
 }

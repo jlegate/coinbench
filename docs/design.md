@@ -81,6 +81,7 @@ libraries, called through cgo.
 | `internal/camera/gphoto` | The libgphoto2 driver |
 | `internal/session` | Owns the camera, live view and commands |
 | `internal/raw` | Measures and renders RAW files with LibRaw |
+| `internal/sharpness` | Scores how sharp a frame is |
 | `internal/calibrate` | Correction math and the exposure loop |
 | `internal/profile` | Loads and saves profiles |
 | `internal/output` | File names and safe writes |
@@ -572,10 +573,11 @@ still work.
 
 ## Testing
 
-- The fake camera serves generated frames and photos, and can fail or disconnect on
-  demand. Its frames show a coin on a grid with a cross in the middle, and when
-  magnified, the part that was asked for. The tests run everything above the
-  driver against it, with the race detector on. Its photo takes as long as its shutter.
+- The fake camera serves generated frames and photos, and can fail, disconnect or go
+  out of focus on demand. Its frames show a coin on a grid with a cross in the middle,
+  and when magnified, the part that was asked for. Out of focus, the whole frame is
+  blurred, more for each step. The tests run everything above the driver against it,
+  with the race detector on. Its photo takes as long as its shutter.
 - The correction math is plain Go, tested with known inputs. Clipped, black and zero
   measurements have to return errors, never infinity or NaN.
 - The LibRaw tests generate a small DNG with known values, because a real RAW file is too

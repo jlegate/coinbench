@@ -51,8 +51,10 @@ type Fake struct {
 	settings     map[Setting]string
 	zoom         float64
 	part         Part
-	// The frames of part, each made when it is first asked for.
-	magnified [fakeFrameCount][]byte
+	blur         int
+	// The frames of part at blur, each made when it is first asked for. The
+	// sharp whole frames are shared instead.
+	cached [fakeFrameCount][]byte
 }
 
 func NewFake() *Fake {
@@ -116,13 +118,13 @@ func (f *Fake) LiveViewFrame() ([]byte, error) {
 	f.liveView = true
 	i := f.frames % fakeFrameCount
 	f.frames++
-	if f.part == WholeFrame {
+	if f.part == WholeFrame && f.blur == 0 {
 		return bytes.Clone(fakeFrame(i)), nil
 	}
-	if f.magnified[i] == nil {
-		f.magnified[i] = encodeFakeFrame(f.part, i)
+	if f.cached[i] == nil {
+		f.cached[i] = encodeFakeFrame(f.part, i, f.blur)
 	}
-	return bytes.Clone(f.magnified[i]), nil
+	return bytes.Clone(f.cached[i]), nil
 }
 
 func (f *Fake) StopLiveView() error {
@@ -160,6 +162,15 @@ func (f *Fake) Magnification() (float64, Part) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.zoom, f.part
+}
+
+// Defocus blurs the frames from now on, more for each step. 0 is sharp, and
+// so are negative steps.
+func (f *Fake) Defocus(steps int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blur = max(steps, 0)
+	f.cached = [fakeFrameCount][]byte{}
 }
 
 func (f *Fake) Setting(s Setting) (string, []string, error) {
@@ -230,7 +241,7 @@ func (f *Fake) stop() {
 // show needs f.mu held.
 func (f *Fake) show(zoom float64, part Part) {
 	f.zoom, f.part = zoom, part
-	f.magnified = [fakeFrameCount][]byte{}
+	f.cached = [fakeFrameCount][]byte{}
 }
 
 // check needs f.mu held.
@@ -263,14 +274,15 @@ var fakeFrames [fakeFrameCount]struct {
 func fakeFrame(i int) []byte {
 	slot := &fakeFrames[i]
 	slot.once.Do(func() {
-		slot.data = encodeFakeFrame(WholeFrame, i)
+		slot.data = encodeFakeFrame(WholeFrame, i, 0)
 	})
 	return slot.data
 }
 
 // encodeFakeFrame draws part of the scene, and over it a white bar that is one
-// step further for each i.
-func encodeFakeFrame(part Part, i int) []byte {
+// step further for each i. Then it blurs the whole picture by blur pixels each
+// way.
+func encodeFakeFrame(part Part, i, blur int) []byte {
 	size := image.Pt(fakeWidth, fakeHeight)
 	if part != WholeFrame {
 		size = image.Pt(fakeMagnifiedWidth, fakeMagnifiedHeight)
@@ -280,6 +292,9 @@ func encodeFakeFrame(part Part, i int) []byte {
 	barWidth := size.X / fakeFrameCount
 	bar := image.Rect(i*barWidth, 0, (i+1)*barWidth, size.Y)
 	draw.Draw(img, bar, image.White, image.Point{}, draw.Src)
+	if blur > 0 {
+		img = boxBlur(img, blur)
+	}
 
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, nil); err != nil {
@@ -328,4 +343,36 @@ func drawFakeScene(img *image.Gray, part Part) {
 	// A black cross marks the middle, its arms as long as each other.
 	fill(image.Rectangle{Min: at(0.48, 0.497), Max: at(0.52, 0.503)}, 0)
 	fill(image.Rectangle{Min: at(0.498, 0.47), Max: at(0.502, 0.53)}, 0)
+}
+
+// boxBlur returns img with each pixel the mean of the pixels up to radius
+// away across, then the same down.
+func boxBlur(img *image.Gray, radius int) *image.Gray {
+	size := img.Bounds().Size()
+	across := image.NewGray(img.Bounds())
+	for y := range size.Y {
+		row := y * img.Stride
+		blurLine(across.Pix[row:], img.Pix[row:], size.X, 1, radius)
+	}
+	down := image.NewGray(img.Bounds())
+	for x := range size.X {
+		blurLine(down.Pix[x:], across.Pix[x:], size.Y, across.Stride, radius)
+	}
+	return down
+}
+
+// blurLine sets n pixels of dst, step apart, to the mean of the pixels of src
+// up to radius away on the same line. Past the ends it repeats the end pixel.
+func blurLine(dst, src []uint8, n, step, radius int) {
+	at := func(i int) int {
+		return int(src[min(max(i, 0), n-1)*step])
+	}
+	sum := 0
+	for i := -radius; i <= radius; i++ {
+		sum += at(i)
+	}
+	for i := range n {
+		dst[i*step] = uint8(sum / (2*radius + 1))
+		sum += at(i+radius+1) - at(i-radius)
+	}
 }
