@@ -71,6 +71,13 @@ h1 {
   margin: 0 0 1rem;
 }
 
+#levels {
+  display: inline-block;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
 #levels button {
   margin-right: 0.25rem;
 }
@@ -78,4 +85,28 @@ h1 {
 /* Nothing else shows which magnification is on. */
 #levels [aria-pressed="true"] {
   font-weight: bold;
+}
+
+#sharpness {
+  margin: 0.5rem 0 0;
+}
+
+/* The text doesn't shake as the digits change. */
+#sharpness-text {
+  font-variant-numeric: tabular-nums;
+}
+
+#reset-best,
+#sharpness label {
+  margin-left: 0.5rem;
+}
+
+/* Out of sight, but read by a screen reader, which skips "hidden" and "display: none". */
+#sharpness-note {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

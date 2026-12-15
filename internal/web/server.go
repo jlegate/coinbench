@@ -27,7 +27,7 @@ var static embed.FS
 type Server struct {
 	session *session.Session
 	out     string   // the folder that photos are saved in
-	streams sync.Map // the ids of the open live view streams
+	streams sync.Map // the open live view streams by id, with their newest frames
 
 	// The long job that runs, such as a capture, one at a time. jobDone is
 	// closed when it ends.
@@ -107,6 +107,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("PUT /api/magnification", s.magnify)
 	mux.HandleFunc("POST /api/captures", s.capture)
 	mux.HandleFunc("GET /live.mjpg", s.live)
+	mux.HandleFunc("GET /api/sharpness", s.sharpness)
 	return mux
 }
 
