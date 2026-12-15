@@ -48,6 +48,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	port := ln.Addr().(*net.TCPAddr).Port
 	srv := &http.Server{
 		Handler: localOnly(port, s.routes()),
+		// A browser opens connections that it never sends a request on, and
+		// Shutdown() would wait 5 s for one.
+		ReadHeaderTimeout: time.Second,
 		// Ends live view streams on shutdown. They never end by themselves.
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
@@ -78,6 +81,8 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(files))
 	mux.HandleFunc("GET /api/status", s.status)
+	mux.HandleFunc("GET /api/settings", s.settings)
+	mux.HandleFunc("PUT /api/settings", s.changeSetting)
 	mux.HandleFunc("GET /live.mjpg", s.live)
 	return mux
 }

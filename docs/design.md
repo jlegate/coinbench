@@ -1,6 +1,7 @@
 # coinbench design
 
-Status: in progress. Live view works. The rest, such as taking photos, is still planned.
+Status: in progress. Live view and the exposure controls work. The rest, such as taking
+photos, is still planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -160,7 +161,8 @@ is left.
 
 coinbench reads the ISO, the shutter and the aperture from the camera, each with the values
 that the camera offers. It leaves out what it can't work with, such as bulb and automatic
-ISO. The shutter's values go from slow to fast.
+ISO. Each list comes in a fixed order: the ISO from low to high, the shutter from slow to
+fast, the aperture from the lowest f-number to the highest.
 
 With the mode dial off M the camera would choose some of them itself. So coinbench then
 refuses to read or change them, and says that the dial is not on M.
@@ -429,6 +431,23 @@ sharper. To focus, move the camera until the number peaks.
 The details will settle as each part is built. Bad input returns 400. Anything that
 would overwrite a file or profile, or start while a capture or calibration is
 running, returns 409.
+
+The exposure controls are a dropdown each for the ISO, the shutter and the aperture, with the
+camera's own names for the values. Two buttons beside each go to the next darker or brighter
+value in its list. The page has no values or steps of its own: it works from the lists that
+the camera reports, whatever is in them. `GET /api/settings` returns each value and its
+choices. `PUT /api/settings` takes one change, such as
+`{"setting": "shutter", "value": "1/60"}`. A setting or a value that the camera doesn't have
+returns 400, and the mode dial off M returns 409. Without a camera it's 503, also when the
+camera is busy with something else for more than 3 s.
+
+A page that shows live view reads the settings again every second. That is how it notices
+that the mode dial was turned, that another page changed a value, or that another lens or
+camera brought other choices. A paused page doesn't ask the camera for anything. The page shows
+each step at once, but sends a dropdown's value only once it has stayed for a quarter of a
+second. So a held arrow key or fast clicks send one change, and live view goes on. If the
+camera refuses a change, the page says why and goes back to what the camera has. A value that
+can't be chosen, such as bulb, is shown until you choose another.
 
 There's no login. The server only listens on 127.0.0.1, and it checks the `Host`,
 `Origin` and `Sec-Fetch-Site` headers, since any website open in the same browser could

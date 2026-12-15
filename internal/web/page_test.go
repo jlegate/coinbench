@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -28,17 +30,31 @@ const (
 )
 
 // clock runs before the page's script. From then on the page's time stands
-// still and its timer doesn't run. passTime() moves the time and runs the
-// update() that the page asked for.
+// still and its timers don't run. passTime() moves the time and runs the
+// timers that are waiting, one after the other and oldest first, however long
+// each was set for.
 const clock = `{
 	let now = Date.now();
+	let lastID = 0;
+	window.timers = new Map();
 	Date.now = () => now;
-	window.setTimeout = (run) => { window.nextUpdate = run; };
-	window.passTime = (ms) => {
+	window.setTimeout = (run) => {
+		timers.set(++lastID, run);
+		return lastID;
+	};
+	window.passTime = async (ms) => {
 		now += ms;
-		return nextUpdate();
+		for (const [id, run] of [...timers]) {
+			// A timer may have run already, from a passTime() in a timer.
+			if (timers.delete(id)) {
+				await run();
+			}
+		}
 	};
 }`
+
+// sendDelay is how long the page waits before it sends a change.
+const sendDelay = 250 * time.Millisecond
 
 // page is the coinbench page in a headless Chrome. The test sends Chrome
 // commands over one pipe and reads the answers from another. Each is a JSON
@@ -167,7 +183,7 @@ func openPage(t *testing.T, ts *testServer) *page {
 		t.Fatalf("Chrome can't open %s: %s", url, opened.Error)
 	}
 	waitFor(t, "the page to load", func() bool {
-		return p.js(`document.readyState == "complete" && typeof nextUpdate == "function"`) == "true"
+		return p.js(`document.readyState == "complete" && timers.size > 0`) == "true"
 	})
 	return p
 }
@@ -246,12 +262,13 @@ func (p *page) shows() string {
 		camera: document.getElementById("camera").textContent,
 		live: document.getElementById("live").checkVisibility() && (document.getElementById("live").naturalWidth > 0 || "no frame"),
 		paused: document.getElementById("paused").checkVisibility(),
+		exposure: document.getElementById("exposure").checkVisibility(),
 	})`)
 }
 
 const (
-	watching = `{"camera":"Fake camera","live":true,"paused":false}`
-	paused   = `{"camera":"Fake camera","live":false,"paused":true}`
+	watching = `{"camera":"Fake camera","live":true,"paused":false,"exposure":true}`
+	paused   = `{"camera":"Fake camera","live":false,"paused":true,"exposure":false}`
 )
 
 func (p *page) waitShows(want string) {
@@ -284,11 +301,10 @@ func (p *page) passTime(d time.Duration) {
 
 func TestPageAfterTheCameraWasAway(t *testing.T) {
 	t.Parallel()
-	first, second := camera.NewFake(), camera.NewFake()
+	first, second := newTestCamera(), camera.NewFake()
 	ts := startServer(t, cameras(first, second))
 	ts.waitStatus(t, "", connected)
-	p := openPage(t, ts)
-	p.waitShows(watching)
+	p := openWatching(t, ts)
 
 	stream := strings.Trim(p.js("stream"), `"`)
 	first.Disconnect()
@@ -296,6 +312,7 @@ func TestPageAfterTheCameraWasAway(t *testing.T) {
 	ts.waitStatus(t, "?stream="+stream, connected)
 	p.passTime(time.Second)
 	waitFor(t, "the page to start live view again", second.LiveView)
+	p.waitExposure("on the second camera", "100 1/13 8", "")
 }
 
 func TestPageAfterARestart(t *testing.T) {
@@ -305,6 +322,9 @@ func TestPageAfterARestart(t *testing.T) {
 	p.waitShows(watching)
 
 	ts.shutDown(t)
+	p.passTime(time.Second)
+	p.wantShows("with coinbench stopped", `{"camera":"coinbench is not running","live":false,"paused":false,"exposure":false}`)
+
 	second := camera.NewFake()
 	restarted := startServerOn(t, ts.port, cameras(second))
 	restarted.waitStatus(t, "", connected)
@@ -335,13 +355,19 @@ func (p *page) input(method, params string) {
 	p.js("new Promise((seen) => requestAnimationFrame(() => requestAnimationFrame(seen)))")
 }
 
-// watchingPage opens the page on a fake camera and waits for live view.
+// openWatching opens the page and waits for live view.
+func openWatching(t *testing.T, ts *testServer) *page {
+	t.Helper()
+	p := openPage(t, ts)
+	p.waitShows(watching)
+	return p
+}
+
+// watchingPage does the same on a fake camera.
 func watchingPage(t *testing.T) (*page, *camera.Fake) {
 	t.Helper()
 	fake := camera.NewFake()
-	p := openPage(t, startConnected(t, fake))
-	p.waitShows(watching)
-	return p, fake
+	return openWatching(t, startConnected(t, fake)), fake
 }
 
 // wantPaused also waits until the page's stream is closed.
@@ -371,6 +397,13 @@ func TestInputStartsTheTimeOver(t *testing.T) {
 		p.passTime(idleLimit - time.Millisecond)
 		p.wantShows("1 ms before the limit after "+input.name, watching)
 	}
+	// A screen reader can send a click or a change with no pointer or key.
+	p.nudge("Shutter darker")
+	p.passTime(idleLimit - time.Millisecond)
+	p.wantShows("1 ms before the limit after a click", watching)
+	p.choose("shutter=1/60")
+	p.passTime(idleLimit - time.Millisecond)
+	p.wantShows("1 ms before the limit after a change", watching)
 	p.passTime(time.Millisecond)
 	p.wantPaused(fake, "at the limit after the last input")
 }
@@ -421,9 +454,9 @@ func TestPausedPageWhenTheCameraComesBack(t *testing.T) {
 	first.Disconnect()
 	ts.waitStatus(t, "", `{"camera":{"connected":false,"error":"camera disconnected"}}`)
 	p.passTime(idleLimit - time.Millisecond)
-	p.wantShows("without a camera", `{"camera":"`+noCamera+`","live":false,"paused":false}`)
+	p.wantShows("without a camera", `{"camera":"`+noCamera+`","live":false,"paused":false,"exposure":false}`)
 	p.passTime(time.Millisecond)
-	p.wantShows("at the limit without a camera", `{"camera":"`+noCamera+`","live":false,"paused":true}`)
+	p.wantShows("at the limit without a camera", `{"camera":"`+noCamera+`","live":false,"paused":true,"exposure":false}`)
 
 	plugIn <- second
 	ts.waitStatus(t, "", connected)
@@ -435,4 +468,457 @@ func TestPausedPageWhenTheCameraComesBack(t *testing.T) {
 	p.passTime(time.Second)
 	p.waitShows(watching)
 	waitFor(t, "live view on the second camera", second.LiveView)
+}
+
+// waitExposure waits until the exposure controls show these values and this
+// note. Until passTime() the page only moves on with the answer to a change.
+// A value in brackets can't be changed.
+func (p *page) waitExposure(when, values, note string) {
+	p.t.Helper()
+	want := fmt.Sprintf("%q", values+" / "+note)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := p.js(`Array.from(document.querySelectorAll("#exposure select"),
+			(select) => select.matches(":disabled") ? "[" + select.value + "]" : select.value).join(" ") +
+			" / " + document.getElementById("exposure-note").textContent`)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			p.t.Fatalf("%s the exposure controls show %s, want %s", when, got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// wantChoices checks a dropdown's list. A choice in brackets can't be chosen.
+func (p *page) wantChoices(s camera.Setting, want ...string) {
+	p.t.Helper()
+	got := p.js(fmt.Sprintf(`Array.from(document.getElementById(%q).options,
+		(option) => option.disabled ? "[" + option.text + "]" : option.text).join(" ")`, s))
+	if got != fmt.Sprintf("%q", strings.Join(want, " ")) {
+		p.t.Errorf("the choices for %s are %s, want %q", s, got, want)
+	}
+}
+
+// wantButtons checks which of the buttons can be pressed.
+func (p *page) wantButtons(when, want string) {
+	p.t.Helper()
+	got := p.js(`Array.from(document.querySelectorAll("#exposure button:enabled"), (button) => button.ariaLabel).join()`)
+	if got != fmt.Sprintf("%q", want) {
+		p.t.Errorf("%s the buttons that can be pressed are %s, want %q", when, got, want)
+	}
+}
+
+// nudge presses a button the way a screen reader does, with a click alone.
+func (p *page) nudge(label string) {
+	p.t.Helper()
+	p.js(fmt.Sprintf(`document.querySelector('[aria-label=%q]').click()`, label))
+}
+
+// send lets the time pass that the page waits before it sends changes. The
+// update() that is due runs first.
+func (p *page) send() {
+	p.t.Helper()
+	p.passTime(sendDelay)
+}
+
+// choose picks values in the same instant, such as "iso=200". The page sees
+// what it sees when a screen reader does that.
+func (p *page) choose(changes ...string) {
+	p.t.Helper()
+	var script strings.Builder
+	for _, change := range changes {
+		id, value, _ := strings.Cut(change, "=")
+		fmt.Fprintf(&script, `
+			document.getElementById(%[1]q).value = %[2]q;
+			document.getElementById(%[1]q).dispatchEvent(new Event("change", { bubbles: true }));`, id, value)
+	}
+	p.js(script.String())
+}
+
+// press presses and releases a key, as Chrome names and numbers it.
+func (p *page) press(key string, code int) {
+	p.t.Helper()
+	for _, kind := range []string{"keyDown", "keyUp"} {
+		p.input("Input.dispatchKeyEvent", fmt.Sprintf(`{"type": %q, "key": %q, "code": %q, "windowsVirtualKeyCode": %d}`, kind, key, key, code))
+	}
+}
+
+// countWrites counts from now on how often the page puts new content into
+// the exposure controls. The count is in "writes".
+func (p *page) countWrites() {
+	p.t.Helper()
+	p.js(`{
+		window.writes = 0;
+		const count = (records) => { writes += records.length; };
+		new MutationObserver(count).observe(document.getElementById("exposure"), { subtree: true, childList: true });
+	}`)
+}
+
+func TestExposureControls(t *testing.T) {
+	t.Parallel()
+	p, fake := watchingPage(t)
+	p.waitExposure("on the fake camera", "100 1/13 8", "")
+	for _, s := range []camera.Setting{camera.ISO, camera.Shutter, camera.Aperture} {
+		_, choices, err := fake.Setting(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.wantChoices(s, choices...)
+	}
+	// What a screen reader says: each dropdown's label, each button with the
+	// word that it shows, and the note when it changes.
+	names := p.js(`[
+		...Array.from(document.querySelectorAll("#exposure select"), (select) => select.labels[0].textContent),
+		...Array.from(document.querySelectorAll("#exposure button"), (button) => button.ariaLabel.endsWith(button.textContent.toLowerCase())),
+		document.getElementById("exposure-note").role,
+	].join()`)
+	if want := `"ISO,Shutter,Aperture,true,true,true,true,true,true,status"`; names != want {
+		t.Errorf("the names are %s, want %s", names, want)
+	}
+}
+
+func TestNudge(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	stream := p.js("stream")
+	p.wantButtons("at the lowest ISO", "ISO brighter,Shutter darker,Shutter brighter,Aperture darker,Aperture brighter")
+	p.nudge("ISO brighter")
+	p.wantButtons("at the highest ISO", "ISO darker,Shutter darker,Shutter brighter,Aperture darker,Aperture brighter")
+	p.send()
+	cam.waitValue(t, camera.ISO, "400")
+
+	for _, tt := range []struct {
+		button  string
+		setting camera.Setting
+		want    string
+	}{
+		{"ISO darker", camera.ISO, "100"},
+		{"Shutter darker", camera.Shutter, "1/90"},
+		{"Shutter darker", camera.Shutter, "1/125"},
+		{"Shutter brighter", camera.Shutter, "1/90"},
+		{"Aperture brighter", camera.Aperture, "6.7"},
+		{"Aperture brighter", camera.Aperture, "5.6"},
+		{"Aperture darker", camera.Aperture, "6.7"},
+	} {
+		p.nudge(tt.button)
+		p.send()
+		cam.waitValue(t, tt.setting, tt.want)
+	}
+	p.passTime(time.Second)
+	p.waitExposure("after the steps", "100 1/90 6.7", "")
+	cam.wantCalls(t, 30, "iso=400 iso=100 shutter=1/90 shutter=1/125 shutter=1/90 aperture=6.7 aperture=5.6 aperture=6.7")
+	p.wantShows("after the steps", watching)
+	if got := p.js("stream"); got != stream {
+		t.Errorf("the page has started live view again: stream %s, was %s", got, stream)
+	}
+}
+
+func TestPageFollowsTheCamera(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	ts := startConnected(t, cam)
+	p := openWatching(t, ts)
+
+	// Another page changes a setting.
+	ts.wantAnswer(t, "PUT", change(camera.Shutter, "1/125"), http.StatusNoContent, "")
+	p.passTime(time.Second)
+	p.waitExposure("after another page's change", "100 1/125 8", "")
+
+	// Another lens, with as many apertures as the last one had.
+	cam.set(func() { cam.settings[camera.Aperture] = offers("8", "2.8 4 5.6 8 11") })
+	p.passTime(time.Second)
+	p.wantChoices(camera.Aperture, "2.8", "4", "5.6", "8", "11")
+	p.nudge("Aperture brighter")
+	p.send()
+	cam.waitValue(t, camera.Aperture, "5.6")
+
+	// The camera's names are used as they are, spaces included.
+	cam.set(func() {
+		cam.settings[camera.Aperture] = setting{
+			Value:   " 8",
+			Choices: []string{"5.6", " 8", "11  mm"},
+		}
+	})
+	p.passTime(time.Second)
+	p.nudge("Aperture darker")
+	p.send()
+	cam.waitValue(t, camera.Aperture, "11  mm")
+}
+
+func TestRefusedChange(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	// Back to what the last read brought, here another page's change.
+	cam.set(func() {
+		cam.settings[camera.Shutter] = offers("1/45", "1/30 1/45 1/60 1/90 1/125")
+		cam.refuse = errors.New("the camera said no")
+	})
+	p.passTime(time.Second)
+	p.choose("shutter=1/30")
+	p.send()
+	p.waitExposure("after a refused change", "100 1/45 8", "Not changed: the camera said no")
+
+	cam.set(func() { cam.refuse = nil })
+	p.choose("shutter=1/90")
+	p.send()
+	waitFor(t, "the answer to the change", func() bool {
+		return p.js("settings.shutter.value") == `"1/90"`
+	})
+
+	// Back to the last change that worked, which no read has brought yet.
+	cam.set(func() { cam.refuse = errors.New("the camera said no") })
+	p.choose("shutter=1/125")
+	p.send()
+	p.waitExposure("after a refused change", "100 1/90 8", "Not changed: the camera said no")
+	p.wantButtons("after a refused change", "ISO brighter,Shutter darker,Shutter brighter,Aperture darker,Aperture brighter")
+	p.passTime(time.Second)
+	p.waitExposure("an update after a refused change", "100 1/90 8", "Not changed: the camera said no")
+
+	cam.set(func() { cam.refuse = nil })
+	p.choose("iso=400")
+	p.send()
+	cam.waitValue(t, camera.ISO, "400")
+	p.waitExposure("after a change that worked", "400 1/90 8", "")
+}
+
+// In one dropdown only the last change is sent.
+func TestRefusedChangeBeforeAnother(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		second string
+		sent   string
+		values string
+		note   string
+	}{
+		{"in the same dropdown", "shutter=1/30", "shutter=1/30", "100 1/30 8", ""},
+		{"in another dropdown", "iso=400", "iso=400 shutter=1/125", "400 1/60 8", `Not changed: the camera does not offer that value: shutter "1/125"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cam := newTestCamera()
+			p := openWatching(t, startConnected(t, cam))
+			// The page doesn't know yet that 1/125 is gone.
+			cam.set(func() { cam.settings[camera.Shutter] = offers("1/60", "1/30 1/60") })
+			p.choose("shutter=1/125", tt.second)
+			p.send()
+			cam.mu.Lock()
+			sent := slices.Sorted(slices.Values(cam.changes))
+			cam.mu.Unlock()
+			if got := strings.Join(sent, " "); got != tt.sent {
+				t.Errorf("the camera was set %q, want %q", got, tt.sent)
+			}
+			p.passTime(time.Second)
+			p.waitExposure("after the answers", tt.values, tt.note)
+		})
+	}
+}
+
+// A refusal that comes after a newer choice in the same dropdown is left out,
+// so the newer choice is still sent.
+func TestRefusedChangeAfterANewerOne(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	cam.set(func() { cam.settings[camera.Shutter] = offers("1/60", "1/30 1/60") })
+	p.js(`{
+		const send = window.fetch;
+		window.fetch = async (...request) => {
+			if (request[1]?.method !== "PUT") {
+				return send(...request);
+			}
+			window.fetch = send;
+			const answer = send(...request);
+			const shutter = document.getElementById("shutter");
+			shutter.value = "1/30";
+			shutter.dispatchEvent(new Event("change", { bubbles: true }));
+			return answer;
+		};
+	}`)
+	p.choose("shutter=1/125")
+	p.send()
+	p.waitExposure("after the refusal", "100 1/30 8", "")
+	p.send()
+	cam.waitValue(t, camera.Shutter, "1/30")
+}
+
+// A held key or fast clicks show each step at once and send only the last.
+func TestStepsSentOnce(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	p.nudge("Shutter darker")
+	p.passTime(sendDelay - time.Millisecond)
+	p.nudge("Shutter darker")
+	p.passTime(sendDelay - time.Millisecond)
+	p.waitExposure("before the steps are sent", "100 1/125 8", "")
+	cam.wantCalls(t, 9, "")
+	p.send()
+	cam.wantCalls(t, 12, "shutter=1/125")
+	p.waitExposure("after the steps are sent", "100 1/125 8", "")
+}
+
+func TestReadFromBeforeAChange(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	// Presses the button when the next read has been answered, before the
+	// page sees that answer.
+	p.js(`{
+		const send = window.fetch;
+		window.fetch = async (...request) => {
+			const answer = await send(...request);
+			if (request[0] === "/api/settings") {
+				window.fetch = send;
+				document.querySelector("[aria-label='Shutter darker']").click();
+			}
+			return answer;
+		};
+	}`)
+	p.passTime(time.Second)
+	p.waitExposure("after an answer from before the change", "100 1/90 8", "")
+	// The next step starts from what was chosen.
+	p.nudge("Shutter darker")
+	p.send()
+	cam.waitValue(t, camera.Shutter, "1/125")
+}
+
+// A read that the camera answered before a change was sent.
+func TestReadDuringAChange(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	p.js(`{
+		const send = window.fetch;
+		window.fetch = async (...request) => {
+			if (request[0] !== "/api/settings" || request[1]) {
+				return send(...request);
+			}
+			window.fetch = send;
+			const answer = await send(...request);
+			await passTime(0);
+			return answer;
+		};
+	}`)
+	p.nudge("Shutter darker")
+	p.passTime(time.Second)
+	cam.waitValue(t, camera.Shutter, "1/90")
+	p.waitExposure("after a read from before the change", "100 1/90 8", "")
+}
+
+func TestDialOffM(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	cam.fail = camera.ErrNotManual
+	p := openWatching(t, startConnected(t, cam))
+	const offM = "Can't set the exposure: the mode dial is not on M"
+	p.waitExposure("with the dial off M from the start", "[] [] []", offM)
+	p.wantButtons("with the dial off M", "")
+	// A screen reader would read the note out again.
+	p.countWrites()
+	p.passTime(time.Second)
+	if got := p.js("writes"); got != "0" {
+		t.Errorf("an update with the dial still off M wrote into the controls %s times", got)
+	}
+
+	// Any other failed read shows the same way.
+	cam.set(func() { cam.fail = errors.New("the camera said no") })
+	p.passTime(time.Second)
+	p.waitExposure("with a read that failed", "[] [] []", "Can't set the exposure: the camera said no")
+
+	cam.set(func() { cam.fail = nil })
+	p.passTime(time.Second)
+	p.waitExposure("with the dial turned to M", "100 1/60 8", "")
+
+	// The page only notices with its next read.
+	cam.set(func() { cam.fail = camera.ErrNotManual })
+	p.choose("iso=400")
+	p.send()
+	p.waitExposure("after a change with the dial off M", "100 1/60 8", "Not changed: the mode dial is not on M")
+	p.passTime(time.Second)
+	p.waitExposure("with the dial turned off M", "[] [] []", offM)
+	p.wantShows("with the dial turned off M", watching)
+}
+
+func TestBusyCamera(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	cam.fail = errBusy
+	p := openPage(t, startConnected(t, cam))
+	// The controls stay away until a read has been answered.
+	p.waitShows(`{"camera":"Fake camera","live":true,"paused":false,"exposure":false}`)
+	cam.set(func() { cam.fail = nil })
+	p.passTime(time.Second)
+	p.waitExposure("with the camera free", "100 1/60 8", "")
+
+	cam.set(func() { cam.fail = errBusy })
+	p.choose("shutter=1/90")
+	p.send()
+	p.waitExposure("after a change that the camera was too busy for", "100 1/60 8", "Not changed: the camera is busy")
+	p.passTime(time.Second)
+	p.waitExposure("with the camera still busy", "100 1/60 8", "Not changed: the camera is busy")
+	p.wantShows("with the camera still busy", watching)
+}
+
+func TestValueOutsideTheChoices(t *testing.T) {
+	t.Parallel()
+	cam := newBulbCamera()
+	p := openWatching(t, startConnected(t, cam))
+	p.waitExposure("on bulb, with a lens without contacts", "100 bulb [implicit auto]", "")
+	p.wantChoices(camera.Shutter, "[bulb]", "0.5", "1/13")
+	p.wantChoices(camera.Aperture, "[implicit auto]")
+	p.wantButtons("on bulb, with a lens without contacts", "ISO brighter")
+
+	p.choose("shutter=0.5")
+	p.wantButtons("after leaving bulb", "ISO brighter,Shutter darker")
+	p.send()
+	cam.waitValue(t, camera.Shutter, "0.5")
+	p.passTime(time.Second)
+	p.waitExposure("an update after leaving bulb", "100 0.5 [implicit auto]", "")
+	p.wantChoices(camera.Shutter, "0.5", "1/13")
+
+	cam.set(func() { cam.settings[camera.Aperture] = offers("8", "5.6 8 11") })
+	p.passTime(time.Second)
+	p.waitExposure("with a lens that has contacts", "100 0.5 8", "")
+}
+
+func TestPausedPageLeavesTheCameraAlone(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	p.passTime(time.Second)
+	cam.wantCalls(t, 6, "")
+	p.passTime(idleLimit)
+	p.wantShows("at the limit", paused)
+	p.passTime(time.Second)
+	cam.wantCalls(t, 6, "")
+}
+
+func TestOpenDropdown(t *testing.T) {
+	t.Parallel()
+	cam := newTestCamera()
+	p := openWatching(t, startConnected(t, cam))
+	at := p.js(`(() => {
+		const box = document.getElementById("shutter").getBoundingClientRect();
+		return { x: box.x + box.width / 2, y: box.y + box.height / 2, button: "left", clickCount: 1 };
+	})()`)
+	for _, kind := range []string{"mousePressed", "mouseReleased"} {
+		p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": %q, %s`, kind, at[1:]))
+	}
+	// In the open list the arrow moves on by two, and only Enter chooses.
+	p.press("ArrowDown", 40)
+	p.press("ArrowDown", 40)
+	p.countWrites()
+	p.passTime(time.Second)
+	if got := p.js(`[document.getElementById("shutter").matches(":open"), writes].join()`); got != `"true,0"` {
+		t.Errorf("after an update that brought nothing new, open and the writes into the controls are %s, want true and 0", got)
+	}
+	cam.wantCalls(t, 6, "")
+	p.press("Enter", 13)
+	p.send()
+	cam.waitValue(t, camera.Shutter, "1/125")
 }

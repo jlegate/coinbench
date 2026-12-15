@@ -10,6 +10,23 @@
 <body>
   <h1>coinbench</h1>
   <p id="camera"></p>
+  <fieldset id="exposure" hidden>
+    <legend>Exposure</legend>
+    <!-- A button's value is its step in the list. Only the ISO's list gets brighter as it goes on. -->
+    <label for="iso">ISO</label>
+    <button type="button" name="iso" value="-1" aria-label="ISO darker">Darker</button>
+    <select id="iso"></select>
+    <button type="button" name="iso" value="1" aria-label="ISO brighter">Brighter</button>
+    <label for="shutter">Shutter</label>
+    <button type="button" name="shutter" value="1" aria-label="Shutter darker">Darker</button>
+    <select id="shutter"></select>
+    <button type="button" name="shutter" value="-1" aria-label="Shutter brighter">Brighter</button>
+    <label for="aperture">Aperture</label>
+    <button type="button" name="aperture" value="1" aria-label="Aperture darker">Darker</button>
+    <select id="aperture"></select>
+    <button type="button" name="aperture" value="-1" aria-label="Aperture brighter">Brighter</button>
+    <p id="exposure-note" role="status"></p>
+  </fieldset>
   <img id="live" alt="Live view" hidden>
   <p id="paused" hidden>Live view is paused. <button id="start" type="button">Start live view</button></p>
 </body>

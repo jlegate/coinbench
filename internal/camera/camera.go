@@ -36,10 +36,11 @@ type Camera interface {
 	StopLiveView() error
 
 	// Setting returns the value of s and the values to choose from, under the
-	// camera's names, such as 10.3, 0.5 and 1/60. The shutter's choices go
-	// from slow to fast. Bulb, automatic ISO and the like are not among the
-	// choices, so the value itself can be missing from them. With the mode
-	// dial off M it returns ErrNotManual.
+	// camera's names, such as 10.3, 0.5 and 1/60. The ISO's choices go from
+	// low to high, the shutter's from slow to fast and the aperture's from
+	// the lowest f-number to the highest. Bulb, automatic ISO and the like
+	// are not among the choices, so the value itself can be missing from
+	// them. With the mode dial off M it returns ErrNotManual.
 	Setting(s Setting) (value string, choices []string, err error)
 
 	// SetSetting changes s to one of its choices. For any other value it

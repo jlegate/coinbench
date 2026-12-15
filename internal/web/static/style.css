@@ -10,3 +10,15 @@ h1 {
 #live {
   max-width: 100%;
 }
+
+#exposure {
+  margin: 1rem 0;
+}
+
+#exposure label ~ label {
+  margin-left: 1rem;
+}
+
+#exposure-note {
+  margin: 0.5rem 0 0;
+}
