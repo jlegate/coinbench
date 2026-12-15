@@ -1,7 +1,11 @@
 // Package camera defines what coinbench needs from a camera, and a fake one.
 package camera
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"slices"
+)
 
 var (
 	ErrClosed   = errors.New("camera is closed")
@@ -11,6 +15,7 @@ var (
 	ErrDisconnected = errors.New("camera disconnected")
 	ErrNotManual    = errors.New("the mode dial is not on M")
 	ErrNotOffered   = errors.New("the camera does not offer that value")
+	ErrLiveViewOff  = errors.New("live view is off")
 )
 
 // Setting is one of the exposure settings.
@@ -48,7 +53,54 @@ type Camera interface {
 	// mode dial off M.
 	SetSetting(s Setting, value string) error
 
+	// MagnificationChoices returns how far live view can zoom in. It starts
+	// with 1, the whole frame, and that is all on a camera that coinbench
+	// can't magnify. It doesn't talk to the camera.
+	MagnificationChoices() []float64
+
+	// SetMagnification makes live view show a part of the frame, or all of it
+	// at zoom 1. The part has x, y in its middle, in fractions of the frame
+	// from the top left corner. Near an edge it is moved to stay inside the
+	// frame. For any other zoom, and for a place outside the frame, it returns
+	// ErrNotOffered. With live view off it returns ErrLiveViewOff, except at
+	// zoom 1. At 1, x and y are not used.
+	SetMagnification(zoom, x, y float64) error
+
+	// Magnification returns what live view shows. That is WholeFrame again
+	// whenever live view goes off. It doesn't talk to the camera.
+	Magnification() (zoom float64, part Part)
+
 	// Close turns live view off and releases the camera. Calls after it
 	// return ErrClosed, but closing twice is safe.
 	Close() error
+}
+
+// Part is a rectangle in fractions of the frame. X and Y are the top left corner.
+type Part struct {
+	X, Y, W, H float64
+}
+
+// WholeFrame is what live view shows at zoom 1.
+var WholeFrame = Part{W: 1, H: 1}
+
+// MagnifiedPart returns the part that SetMagnification() makes live view show,
+// on a camera where zoom 5 shows a fifth of the frame each way, and so on. It
+// also does the checks of SetMagnification().
+func MagnifiedPart(choices []float64, zoom, x, y float64) (Part, error) {
+	if !slices.Contains(choices, zoom) {
+		return Part{}, fmt.Errorf("%w: magnification %v", ErrNotOffered, zoom)
+	}
+	if zoom == 1 {
+		return WholeFrame, nil
+	}
+	if !(x >= 0 && x <= 1 && y >= 0 && y <= 1) { // also when NaN
+		return Part{}, fmt.Errorf("%w: position %v,%v", ErrNotOffered, x, y)
+	}
+	size := 1 / zoom
+	return Part{
+		X: min(max(x-size/2, 0), 1-size),
+		Y: min(max(y-size/2, 0), 1-size),
+		W: size,
+		H: size,
+	}, nil
 }
