@@ -276,6 +276,8 @@ func TestRoutes(t *testing.T) {
 		{"DELETE", "/api/magnification", http.StatusMethodNotAllowed, ""},
 		{"PUT", "/api/captures", http.StatusMethodNotAllowed, ""},
 		{"DELETE", "/api/captures", http.StatusMethodNotAllowed, ""},
+		{"POST", "/api/sharpness", http.StatusMethodNotAllowed, ""},
+		{"DELETE", "/api/sharpness", http.StatusMethodNotAllowed, ""},
 		// "GET /" takes every GET that nothing else takes.
 		{"GET", "/api/captures", http.StatusNotFound, ""},
 	} {

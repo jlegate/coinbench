@@ -16,7 +16,8 @@ import (
 
 // countScript wraps the page's fetch(). It keeps the method and path of each
 // request in requests, the body of a capture too, and adds "answered" when
-// the answer is there. holdNext(what, fake) holds the next request for what,
+// the answer is there. It leaves out GET /api/sharpness, which goes out at a
+// pace of its own. holdNext(what, fake) holds the next request for what,
 // such as "GET /api/settings", until letGo(). Without fake the request is
 // sent at once and its answer held. With fake it is never sent: fake is
 // [status, body] for the answer, or "throw" for a fetch() that throws. The
@@ -32,6 +33,9 @@ const countScript = `{
 		hold.done = new Promise((letGo) => { window.letGo = letGo; });
 	};
 	window.fetch = async (url, options) => {
+		if (url.startsWith("/api/sharpness")) {
+			return send(url, options);
+		}
 		const what = (options?.method ?? "GET") + " " + new URL(url, location).pathname;
 		requests.push(what.startsWith("POST") ? what + " " + options.body : what);
 		let answer;
@@ -928,9 +932,9 @@ func TestStatusFromBeforeTheAnswer(t *testing.T) {
 	letGo()
 	p.waitPhotoNote("after the photo", ts.savedNote("1-obverse.dng"))
 	p.js("letGo()")
-	// The update has ended when it has set its timer.
+	// The update has ended when it has set its timer, beside measure()'s.
 	waitFor(t, "the update", func() bool {
-		return p.js("timers.size") == "1"
+		return p.js("timers.size") == "2"
 	})
 	if got := p.requests(); !strings.Contains(got, `GET /api/status answered`) {
 		t.Errorf("the held status was not answered: %s", got)
