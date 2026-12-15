@@ -2,6 +2,7 @@ package gphoto
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,9 +15,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/jlegate/coinbench/internal/calibrate"
 	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/profile"
 	"github.com/jlegate/coinbench/internal/raw"
 )
 
@@ -1598,6 +1602,277 @@ func TestPhoto(t *testing.T) {
 	wantView(t, cam, middle)
 	if bytes.Equal(first, second) || bytes.Equal(second, third) {
 		t.Error("got the same photo twice")
+	}
+}
+
+// photoOverhead is how much longer than its shutter a photo on MF may take.
+// During live view a T3i photo took 1.6 to 2.65 s on top of its shutter, from
+// 1/40 to 1 s. The shutter read back before each photo is the main guard;
+// this only catches a photo far slower than the one asked for.
+const photoOverhead = 3 * time.Second
+
+// cameraShooter runs the calibration loop on the camera, with a few live view
+// frames before each photo, as the page would show. Before each photo it
+// reads the camera's shutter back and refuses one slower than 1 s or other
+// than the one it set. After it, a photo that took too long for its shutter
+// fails, as the camera may have used a slower one.
+type cameraShooter struct {
+	t   *testing.T
+	cam camera.Camera
+	set string // the last name given to SetShutter()
+}
+
+func (c *cameraShooter) Shutter(context.Context) (string, []string, error) {
+	return c.cam.Setting(camera.Shutter)
+}
+
+func (c *cameraShooter) SetShutter(_ context.Context, value string) error {
+	c.t.Logf("the shutter to %s", value)
+	c.set = value
+	return c.cam.SetSetting(camera.Shutter, value)
+}
+
+func (c *cameraShooter) Measure(_ context.Context, r profile.Region) (calibrate.Measurement, error) {
+	for range 3 {
+		if _, err := c.cam.LiveViewFrame(); err != nil {
+			return calibrate.Measurement{}, err
+		}
+	}
+	value, _, err := c.cam.Setting(camera.Shutter)
+	if err != nil {
+		return calibrate.Measurement{}, err
+	}
+	seconds, err := camera.ShutterSeconds(value)
+	if err != nil || seconds > camera.SlowestShutter {
+		return calibrate.Measurement{}, fmt.Errorf("no photo: the camera's shutter is %s, slower than 1 s", value)
+	}
+	if c.set != "" && value != c.set {
+		return calibrate.Measurement{}, fmt.Errorf("no photo: the camera's shutter is %s, not %s as set", value, c.set)
+	}
+	start := time.Now()
+	photo, err := c.cam.TakePhoto()
+	if err != nil {
+		return calibrate.Measurement{}, err
+	}
+	took := time.Since(start)
+	c.t.Logf("a photo at %s took %v", value, took.Round(time.Millisecond))
+	if photo.AF {
+		return calibrate.Measurement{}, errors.New("the lens is on AF, so the photo's time says nothing about its shutter")
+	}
+	if limit := time.Duration(seconds*float64(time.Second)) + photoOverhead; took > limit {
+		return calibrate.Measurement{}, fmt.Errorf("a photo at %s took %v, over %v, so the camera may have used a slower shutter", value, took, limit)
+	}
+	img, err := raw.Decode(photo.Data)
+	if err != nil {
+		return calibrate.Measurement{}, err
+	}
+	defer img.Close()
+	m, err := img.Measure(raw.Region(r))
+	return calibrate.Measurement(m), err
+}
+
+// lateCamera takes each photo 1 s past what photoOverhead allows.
+type lateCamera struct {
+	*camera.Fake
+}
+
+func (l lateCamera) TakePhoto() (camera.Photo, error) {
+	time.Sleep(photoOverhead + time.Second)
+	return l.Fake.TakePhoto()
+}
+
+// TestCameraShooterChecksTheShutter runs TestCalibrate()'s shooter on the
+// fake camera.
+func TestCameraShooterChecksTheShutter(t *testing.T) {
+	region := profile.Region{X: 0, Y: 0, W: 0.2, H: 0.2}
+	synctest.Test(t, func(t *testing.T) {
+		for _, tt := range []struct {
+			name   string
+			camera string // the shutter on the camera
+			set    string // what the shooter set
+			af     bool
+			late   bool
+			want   string
+		}{
+			{"slower than 1 s", "2", "", false, false, "slower than 1 s"},
+			{"not as set", "1/4", "1/8", false, false, "not 1/8 as set"},
+			{"AF", "1", "", true, false, "on AF"},
+			{"too long", "1/4", "1/4", false, true, "may have used a slower shutter"},
+			{"as set", "1", "1", false, false, ""},
+		} {
+			fake := camera.NewFake()
+			fake.SetAF(tt.af)
+			if err := fake.SetSetting(camera.Shutter, tt.camera); err != nil {
+				t.Fatal(err)
+			}
+			var cam camera.Camera = fake
+			if tt.late {
+				cam = lateCamera{fake}
+			}
+			c := &cameraShooter{t: t, cam: cam, set: tt.set}
+			start := time.Now()
+			_, err := c.Measure(context.Background(), region)
+			took := time.Since(start)
+			if tt.want == "" {
+				if err != nil {
+					t.Errorf("%s: %v", tt.name, err)
+				}
+				continue
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("%s: got %v, want %q", tt.name, err, tt.want)
+			}
+			// The fake's photo takes as long as its shutter, and frames take 40 ms.
+			if photo := took > time.Second/2; photo != (tt.af || tt.late) {
+				t.Errorf("%s: took %v, so a photo was taken: %v", tt.name, took, photo)
+			}
+		}
+	})
+}
+
+// calibrateFrom sets start through c, so that c knows it, and runs the loop
+// from there, logging each step.
+func (c *cameraShooter) calibrateFrom(name, start string, p profile.Profile) (string, []calibrate.Step, error) {
+	if err := c.SetShutter(context.Background(), start); err != nil {
+		return "", nil, err
+	}
+	c.t.Logf("%s: from %s", name, start)
+	var steps []calibrate.Step
+	got, err := calibrate.Run(context.Background(), p, c, func(s calibrate.Step) {
+		c.t.Logf("%s: photo %d at %s, green %.4f, %.2f stops, clipped %v", name, len(steps)+1, s.Shutter, s.Level, s.Error, s.Clipped)
+		steps = append(steps, s)
+	})
+	return got, steps, err
+}
+
+// TestCalibrateTwiceOnTheFake runs TestCalibrate()'s flow on the fake: one
+// shooter, runs in a row from other shutters. Each must settle.
+func TestCalibrateTwiceOnTheFake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &cameraShooter{t: t, cam: camera.NewFake()}
+		p := profile.Profile{
+			Name:           "test",
+			SamplingRegion: profile.Region{X: 0, Y: 0, W: 0.2, H: 0.2},
+			Target:         0.4,
+			JPEGLevel:      0.5,
+			Tolerance:      profile.MinTolerance,
+		}
+		for _, start := range []string{"1/50", "1/8", "1/4", "2"} {
+			if got, _, err := c.calibrateFrom("from "+start, start, p); got != "1/13" || err != nil {
+				t.Errorf("from %s: got %q, %v, want 1/13", start, got, err)
+			}
+		}
+	})
+}
+
+// shutterNear returns the choice within 1/6 stop of seconds.
+func shutterNear(choices []string, seconds float64) (string, bool) {
+	for _, name := range choices {
+		if s, err := camera.ShutterSeconds(name); err == nil && math.Abs(math.Log2(s/seconds)) < 1.0/6 {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// TestCalibrate needs a Canon EOS camera on USB with the mode dial on M, the
+// lens on MF, a bare background along the left edge of the frame and a
+// shutter of 1 s or faster that looks right, and COINBENCH_CAMERA=open. It
+// takes a photo for the target, then runs the loop from other shutters. It
+// puts the shutter back and deletes nothing from the card.
+func TestCalibrate(t *testing.T) {
+	if useUSB(t) != "open" {
+		t.Skip("COINBENCH_CAMERA is not open")
+	}
+	cam, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := cam.Close(); err != nil {
+			t.Errorf("THE CAMERA MAY STILL HAVE LIVE VIEW ON, look at its mirror: %v", err)
+			return
+		}
+		t.Log("live view is off and the camera is closed")
+	})
+	first, choices, err := cam.Setting(camera.Shutter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seconds, err := camera.ShutterSeconds(first)
+	if err != nil || seconds > camera.SlowestShutter {
+		t.Fatalf("the shutter is %s, %v: set one of %v s or faster and start again", first, err, camera.SlowestShutter)
+	}
+	t.Cleanup(func() {
+		if err := cam.SetSetting(camera.Shutter, first); err != nil {
+			t.Errorf("putting the shutter back to %s: %v", first, err)
+		}
+		if now, _, err := cam.Setting(camera.Shutter); now != first || err != nil {
+			t.Errorf("the shutter is %s, %v, want %s as before the test", now, err, first)
+		}
+	})
+
+	shooter := &cameraShooter{t: t, cam: cam}
+	region := profile.Region{X: 0.02, Y: 0.1, W: 0.1, H: 0.8}
+	m, err := shooter.Measure(context.Background(), region)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Clipped > 0 || max(m.R, m.G, m.B) >= 1 {
+		t.Fatalf("the background is clipped at %s: %+v", first, m)
+	}
+	t.Logf("the target is green %.4f at %s", m.G, first)
+	p := profile.Profile{
+		Name:           "test",
+		SamplingRegion: region,
+		Target:         m.G,
+		JPEGLevel:      0.5,
+		Tolerance:      profile.MinTolerance,
+	}
+
+	// The fastest choice of 2 s or slower. A photo at it takes long enough
+	// for the time check to see, if the move to 1 s has not landed.
+	slow := ""
+	for _, name := range choices {
+		if s, err := camera.ShutterSeconds(name); err == nil && s >= 2 {
+			slow = name
+		}
+	}
+	at := slices.Index(choices, first)
+	for _, tt := range []struct {
+		name  string
+		stops float64 // from the first shutter, 0 for start
+		start string
+	}{
+		{name: "2 stops slower", stops: 2},
+		{name: "2 stops faster", stops: -2},
+		{name: "4 stops slower", stops: 4},
+		{name: "from 2 s or slower", start: slow},
+	} {
+		start := tt.start
+		if tt.stops == 0 && start == "" {
+			t.Logf("%s: skipped, as the camera offers no shutter of 2 s or slower", tt.name)
+			continue
+		}
+		if tt.stops != 0 {
+			var ok bool
+			start, ok = shutterNear(choices, seconds*math.Exp2(tt.stops))
+			if s, err := camera.ShutterSeconds(start); !ok || err != nil || s > camera.SlowestShutter {
+				t.Logf("%s: skipped, as it would start slower than 1 s or past the end of the list", tt.name)
+				continue
+			}
+		}
+		got, steps, err := shooter.calibrateFrom(tt.name, start, p)
+		if err != nil {
+			t.Errorf("%s: %v", tt.name, err)
+			continue
+		}
+		if i := slices.Index(choices, got); len(steps) > 6 || i < at-1 || i > at+1 {
+			t.Errorf("%s: settled on %s after %d photos, want %s or a neighbour within 6", tt.name, got, len(steps), first)
+		}
+		if tt.stops == 4 && (len(steps) == 0 || !steps[0].Clipped) {
+			t.Logf("%s: the background is not clipped 4 stops up, so the clipped steps are not shown", tt.name)
+		}
 	}
 }
 

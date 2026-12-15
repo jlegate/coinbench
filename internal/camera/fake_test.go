@@ -207,6 +207,35 @@ func TestFakePhoto(t *testing.T) {
 		if zoom, part := f.Magnification(); zoom != 5 || !near(part, Part{0.2, 0.5, 0.2, 0.2}) {
 			t.Errorf("after the photo live view shows %v, %v, not what it showed before", zoom, part)
 		}
+
+		// The background follows the shutter.
+		for _, tt := range []struct {
+			shutter string
+			green   float64
+			clipped bool
+		}{
+			{"1/13", 0.4, false},
+			{"1/25", 0.2, false},
+			{"1/6", 0.8, false},
+			{"1/4", 1, true},
+		} {
+			if err := f.SetSetting(Shutter, tt.shutter); err != nil {
+				t.Fatal(err)
+			}
+			photo, err := f.TakePhoto()
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := raw.Decode(photo.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := img.Measure(raw.Region{X: 0, Y: 0, W: 0.2, H: 0.2})
+			img.Close()
+			if err != nil || math.Abs(m.G-tt.green) > 1e-3 || (m.Clipped > 0) != tt.clipped {
+				t.Errorf("at %s the background is %+v, %v, want green %v, clipped %v", tt.shutter, m, err, tt.green, tt.clipped)
+			}
+		}
 	})
 }
 
