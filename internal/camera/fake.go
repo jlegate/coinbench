@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jlegate/coinbench/internal/raw/rawtest"
 )
 
 const (
@@ -173,6 +175,20 @@ func (f *Fake) SetSetting(s Setting, value string) error {
 	return nil
 }
 
+// TakePhoto returns a small RAW file that shows a dark disc on grey. The lens
+// is on MF.
+func (f *Fake) TakePhoto() (Photo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.check(); err != nil {
+		return Photo{}, err
+	}
+	return Photo{
+		Data: bytes.Clone(fakePhoto()),
+		Ext:  "dng",
+	}, nil
+}
+
 func (f *Fake) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -198,6 +214,15 @@ func (f *Fake) check() error {
 		return f.err
 	}
 }
+
+var fakePhoto = sync.OnceValue(func() []byte {
+	return rawtest.Photo{
+		Width:      518,
+		Height:     346,
+		Background: [3]float64{0.4, 0.4, 0.4},
+		Coin:       [3]float64{0.1, 0.08, 0.05},
+	}.DNG()
+})
 
 // Encoding is slow under the race detector, so each frame is encoded once.
 var fakeFrames [fakeFrameCount]struct {

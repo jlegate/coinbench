@@ -27,6 +27,16 @@ const (
 	Aperture Setting = "aperture"
 )
 
+// Photo is one RAW photo, as the camera made it.
+type Photo struct {
+	Data []byte
+	// Ext is the file's type in lower case, without the dot, such as cr2.
+	Ext string
+	// AF is whether the lens was on autofocus. The camera may then have
+	// refocused before the photo.
+	AF bool
+}
+
 // Camera is one connected camera. It is not safe for concurrent use.
 type Camera interface {
 	// Model returns ErrDisconnected once the camera is gone. It doesn't
@@ -69,6 +79,13 @@ type Camera interface {
 	// Magnification returns what live view shows. That is WholeFrame again
 	// whenever live view goes off. It doesn't talk to the camera.
 	Magnification() (zoom float64, part Part)
+
+	// TakePhoto takes a RAW photo and returns it from the camera's memory.
+	// Nothing goes to the card. It takes as long as the shutter and the
+	// transfer, and no frame comes meanwhile. Afterwards live view is on or
+	// off as before, and is magnified again as before if that works. With
+	// the mode dial off M it returns ErrNotManual. The caller owns the photo.
+	TakePhoto() (Photo, error)
 
 	// Close turns live view off and releases the camera. Calls after it
 	// return ErrClosed, but closing twice is safe.
