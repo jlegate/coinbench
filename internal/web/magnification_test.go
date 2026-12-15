@@ -181,10 +181,18 @@ func TestCameraThatCantMagnify(t *testing.T) {
 	ts.watch(t)
 	const whole = `{"zoom":1,"part":{"x":0,"y":0,"w":1,"h":1},"choices":[1]}`
 	ts.wantView(t, "GET", "", http.StatusOK, whole)
-	// The fake checks its own choices. A driver that answers with a reason of
-	// its own gets a 500, as in TestMagnificationWhenTheCameraFails.
+	// The fake checks its own choices.
 	ts.wantView(t, "PUT", `{"zoom":5,"x":0.5,"y":0.5}`, http.StatusBadRequest, `{"error":"the camera does not offer that value: magnification 5"}`)
 	ts.wantView(t, "PUT", `{"zoom":1,"x":0.5,"y":0.5}`, http.StatusOK, whole)
+}
+
+// A driver that refuses with a reason of its own, as the gphoto driver does
+// without a sensor size, gets a 400 with the reason.
+func TestCameraThatCantMagnifyGivesTheReason(t *testing.T) {
+	refuse := fmt.Errorf("%w: can't magnify on this camera: no size", camera.ErrNotOffered)
+	ts := startConnected(t, &zoomCamera{Fake: camera.NewFake(), choices: []float64{1}, refuse: refuse})
+	ts.watch(t)
+	ts.wantView(t, "PUT", `{"zoom":5,"x":0.5,"y":0.5}`, http.StatusBadRequest, `{"error":"the camera does not offer that value: can't magnify on this camera: no size"}`)
 }
 
 // The page's side.

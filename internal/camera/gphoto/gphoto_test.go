@@ -741,18 +741,22 @@ func TestMagnify(t *testing.T) {
 			t.Errorf("wrote %s=%s", name, value)
 			return nil
 		}
-		if err := d.magnify(write, 5, 0.5, 0.5); err == nil || err.Error() != "can't magnify on this camera: no size" {
-			t.Errorf("5x: got %v", err)
-		}
-		d.sensorErr = camera.ErrDisconnected
 		err := d.magnify(write, 5, 0.5, 0.5)
-		onlyError(t, err, nil)
+		onlyError(t, err, camera.ErrNotOffered)
+		if want := "the camera does not offer that value: can't magnify on this camera: no size"; err.Error() != want {
+			t.Errorf("5x: got %q, want %q", err, want)
+		}
+		// An old ErrDisconnected must not read as a new one.
+		d.sensorErr = camera.ErrDisconnected
+		onlyError(t, d.magnify(write, 5, 0.5, 0.5), camera.ErrNotOffered)
 		onlyError(t, d.magnify(write, 10, 0.5, 0.5), camera.ErrNotOffered)
 		if err := d.magnify(write, 1, 0, 0); err != nil {
 			t.Errorf("1x: %v", err)
 		}
 		wantView(t, d, whole)
 		d.live = false // or Close() would ask the camera
+		// Not a 409 for live view being off: the camera can't magnify at all.
+		onlyError(t, d.magnify(write, 5, 0.5, 0.5), camera.ErrNotOffered)
 	})
 }
 
