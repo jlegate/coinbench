@@ -41,8 +41,9 @@ and other cameras may follow.
 Set the camera's mode dial to M and the lens to MF, and set "Auto power off" to "Off" in
 its menu. Plug it in over USB and switch it on. If you're copying photos off the card, let
 it finish before you start coinbench. While coinbench runs, it takes the camera for itself
-each time you plug it in. It also sets the camera to RAW each time, and leaves it on RAW.
-Stop coinbench to copy photos.
+each time you plug it in. It also sets the camera to RAW each time, and its aspect ratio to
+the shape of the sensor, and leaves them so. The camera's own JPEGs keep that shape until you
+change it in its menu. Stop coinbench to copy photos.
 
 Photos go to the computer and never to the card. For that coinbench may change the capture
 target in `~/.gphoto/settings`, which the `gphoto2` command uses too.

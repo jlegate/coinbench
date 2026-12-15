@@ -107,6 +107,9 @@ func TestGPError(t *testing.T) {
 		t.Run(fmt.Sprint(tt.rc), func(t *testing.T) {
 			err := gpError("open the camera", tt.rc)
 			onlyError(t, err, tt.want)
+			if got := errors.Is(err, errCameraBusy); got != (tt.rc == -110) {
+				t.Errorf("errors.Is(%q, errCameraBusy) = %v", err, got)
+			}
 			if !strings.HasPrefix(err.Error(), "open the camera: ") {
 				t.Errorf("%q doesn't start with what was being done", err)
 			}
@@ -503,6 +506,282 @@ func TestUseRAW(t *testing.T) {
 		onlyError(t, err, nil)
 		if err.Error() != "could not set the camera to RAW: read failed" || c.writes != nil {
 			t.Errorf("got %q, wrote %q", err, c.writes)
+		}
+	})
+}
+
+// The T3i's choices for aspectratio, in its order.
+var t3iRatios = []string{"3:2", "4:3", "16:9", "1:1"}
+
+func TestMatchingRatio(t *testing.T) {
+	t3i := image.Pt(5184, 3456)
+	for _, tt := range []struct {
+		choices []string
+		sensor  image.Point
+		want    string
+	}{
+		{t3iRatios, t3i, "3:2"},
+		{[]string{"1:1", "16:9", "4:3", "3:2"}, t3i, "3:2"},
+		{t3iRatios, image.Pt(5183, 3456), "3:2"},
+		{t3iRatios, image.Pt(4608, 3456), "4:3"},
+		{t3iRatios, image.Pt(6000, 4000), "3:2"},
+		{t3iRatios, image.Pt(1920, 1080), "16:9"},
+		// Within 1 percent, and just over.
+		{t3iRatios, image.Pt(1515, 1000), "3:2"},
+		{t3iRatios, image.Pt(1486, 1000), "3:2"},
+		{t3iRatios, image.Pt(1516, 1000), ""},
+		{t3iRatios, image.Pt(1485, 1000), ""},
+		// Equal ones: the first wins. Near ones: the nearest wins.
+		{[]string{"6:4", "3:2"}, t3i, "6:4"},
+		{[]string{"3:2", "301:200"}, image.Pt(3010, 2000), "301:200"},
+		{[]string{"301:200", "3:2"}, t3i, "3:2"},
+		// No shape near enough, such as about 1.42.
+		{t3iRatios, image.Pt(4970, 3500), ""},
+		{[]string{"4:3", "16:9", "1:1"}, t3i, ""},
+		{nil, t3i, ""},
+		{[]string{"1.6x", "", "3:0", "0:2", "a:b", "3:2:1", "-3:-2", ":", "3:", ":2"}, t3i, ""},
+		// No size.
+		{t3iRatios, image.Point{}, ""},
+		{t3iRatios, image.Pt(5184, 0), ""},
+		{t3iRatios, image.Pt(0, 3456), ""},
+		{t3iRatios, image.Pt(-3, -2), ""},
+	} {
+		got, ok := matchingRatio(tt.choices, tt.sensor)
+		if got != tt.want || ok != (tt.want != "") {
+			t.Errorf("%q at %v: got %q, %v, want %q", tt.choices, tt.sensor, got, ok, tt.want)
+		}
+	}
+}
+
+// shortBusyWait makes writeWhenReady() wait 1 ms for the test.
+func shortBusyWait(t *testing.T) {
+	t.Helper()
+	old := busyWait
+	busyWait = time.Millisecond
+	t.Cleanup(func() { busyWait = old })
+}
+
+// busyFirst writes to c, but answers busy the first n times.
+func busyFirst(c *testCamera, n int) writeFunc {
+	return func(name, value string) error {
+		if n == 0 {
+			return c.write(name, value)
+		}
+		n--
+		c.writes = append(c.writes, name+"="+value)
+		return gpError("set "+name, -110)
+	}
+}
+
+func TestWriteWhenReady(t *testing.T) {
+	shortBusyWait(t)
+	for busy := range busyTries {
+		c := newTestCamera()
+		start := time.Now()
+		err := writeWhenReady(busyFirst(c, busy), "iso", "200")
+		took := time.Since(start)
+		if err != nil || len(c.writes) != busy+1 || c.values["iso"] != "200" {
+			t.Errorf("busy %d times: %v, wrote %q, iso is %q", busy, err, c.writes, c.values["iso"])
+		}
+		if took < time.Duration(busy)*busyWait {
+			t.Errorf("busy %d times: took %v, want at least %v", busy, took, time.Duration(busy)*busyWait)
+		}
+	}
+
+	t.Run("always busy", func(t *testing.T) {
+		c := newTestCamera()
+		err := writeWhenReady(busyFirst(c, busyTries+1), "iso", "200")
+		onlyError(t, err, nil)
+		want := "set iso: the camera is not ready: libgphoto2 error -110: I/O in progress"
+		if !errors.Is(err, errCameraBusy) || err.Error() != want {
+			t.Errorf("got %q, want %q", err, want)
+		}
+		if len(c.writes) != 5 || c.values["iso"] != "100" {
+			t.Errorf("wrote %q, iso is %q", c.writes, c.values["iso"])
+		}
+	})
+	for name, refusal := range map[string]error{
+		"refused":   errTestWrite,
+		"went away": gpError("set iso", -52),
+		"timeout":   gpError("set iso", -10),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newTestCamera()
+			c.writeErr = refusal
+			err := writeWhenReady(c.write, "iso", "200")
+			if err != refusal || len(c.writes) != 1 {
+				t.Errorf("got %v, wrote %q", err, c.writes)
+			}
+		})
+	}
+	t.Run("busy, then refused", func(t *testing.T) {
+		c := newTestCamera()
+		c.writeErr = errTestWrite
+		err := writeWhenReady(busyFirst(c, 1), "iso", "200")
+		if err != errTestWrite || len(c.writes) != 2 {
+			t.Errorf("got %v, wrote %q", err, c.writes)
+		}
+	})
+}
+
+// ratioCamera is the T3i with an aspectratio setting at value.
+func ratioCamera(value string) *testCamera {
+	c := newTestCamera()
+	c.values["aspectratio"] = value
+	c.choices["aspectratio"] = t3iRatios
+	return c
+}
+
+func TestUseSensorRatio(t *testing.T) {
+	t3i := image.Pt(5184, 3456)
+
+	c := ratioCamera("1:1")
+	if err := useSensorRatio(c.read, c.write, t3i); err != nil || !slices.Equal(c.writes, []string{"aspectratio=3:2"}) {
+		t.Errorf("1:1: %v, wrote %q", err, c.writes)
+	}
+	if c.values["aspectratio"] != "3:2" {
+		t.Errorf("1:1: the ratio is %q afterwards", c.values["aspectratio"])
+	}
+
+	c = ratioCamera("3:2")
+	if err := useSensorRatio(c.read, c.write, t3i); err != nil || c.writes != nil {
+		t.Errorf("already 3:2: %v, wrote %q", err, c.writes)
+	}
+
+	// The match is not the first choice.
+	c = ratioCamera("1:1")
+	if err := useSensorRatio(c.read, c.write, image.Pt(4608, 3456)); err != nil || !slices.Equal(c.writes, []string{"aspectratio=4:3"}) {
+		t.Errorf("a 4:3 sensor: %v, wrote %q", err, c.writes)
+	}
+
+	t.Run("busy at first", func(t *testing.T) {
+		shortBusyWait(t)
+		c := ratioCamera("1:1")
+		err := useSensorRatio(c.read, busyFirst(c, 2), t3i)
+		want := slices.Repeat([]string{"aspectratio=3:2"}, 3)
+		if err != nil || !slices.Equal(c.writes, want) || c.values["aspectratio"] != "3:2" {
+			t.Errorf("got %v, wrote %q, the ratio is %q", err, c.writes, c.values["aspectratio"])
+		}
+	})
+
+	t.Run("no such setting", func(t *testing.T) {
+		c := newTestCamera()
+		err := useSensorRatio(c.read, c.write, t3i)
+		onlyError(t, err, nil)
+		if !errors.Is(err, errTestRead) || err.Error() != "could not set the aspect ratio: read failed" || c.writes != nil {
+			t.Errorf("got %q, wrote %q", err, c.writes)
+		}
+	})
+	t.Run("no matching choice", func(t *testing.T) {
+		c := ratioCamera("1:1")
+		c.choices["aspectratio"] = []string{"4:3", "16:9", "1:1"}
+		err := useSensorRatio(c.read, c.write, t3i)
+		onlyError(t, err, nil)
+		want := `could not set the aspect ratio: none of ["4:3" "16:9" "1:1"] has the shape of 5184x3456`
+		if err.Error() != want || c.writes != nil {
+			t.Errorf("got %q, wrote %q, want %q", err, c.writes, want)
+		}
+	})
+	t.Run("no sensor size", func(t *testing.T) {
+		c := ratioCamera("1:1")
+		err := useSensorRatio(c.read, c.write, image.Point{})
+		onlyError(t, err, nil)
+		if c.writes != nil {
+			t.Errorf("wrote %q", c.writes)
+		}
+	})
+	t.Run("the camera refuses", func(t *testing.T) {
+		c := ratioCamera("1:1")
+		c.writeErr = gpError("set aspectratio", -52)
+		err := useSensorRatio(c.read, c.write, t3i)
+		onlyError(t, err, camera.ErrDisconnected)
+		want := "could not set the aspect ratio to 3:2: " + c.writeErr.Error()
+		if err.Error() != want || !slices.Equal(c.writes, []string{"aspectratio=3:2"}) {
+			t.Errorf("got %q, wrote %q, want %q", err, c.writes, want)
+		}
+	})
+}
+
+func TestAfterConnect(t *testing.T) {
+	const info = "eosversion=0,size=5184x3456,size2=5184x3456,points={{-1477,0,186,139}},select={},unknown={1000}"
+	// connected is the T3i after connecting, with the focus info and at ratio.
+	connected := func(ratio string) *testCamera {
+		c := ratioCamera(ratio)
+		c.values["focusinfo"] = info
+		c.choices["focusinfo"] = nil
+		return c
+	}
+	noLog := func() string { return "" }
+	// check runs afterConnect() and wants no error, the writes and the choices.
+	check := func(t *testing.T, c *testCamera, writes []string, choices []float64) *driver {
+		t.Helper()
+		d := unopened(t)
+		t.Cleanup(func() { d.Close() })
+		if err := d.afterConnect(c.read, c.write, noLog); err != nil {
+			t.Errorf("got %v", err)
+		}
+		if !slices.Equal(c.writes, writes) {
+			t.Errorf("wrote %q, want %q", c.writes, writes)
+		}
+		if got := d.MagnificationChoices(); !slices.Equal(got, choices) {
+			t.Errorf("MagnificationChoices: got %v, want %v", got, choices)
+		}
+		return d
+	}
+
+	t.Run("the usual case", func(t *testing.T) {
+		c := connected("1:1")
+		d := check(t, c, []string{"aspectratio=3:2"}, []float64{1, 5})
+		if d.sensor != image.Pt(5184, 3456) || d.sensorErr != nil {
+			t.Errorf("the sensor is %v, %v", d.sensor, d.sensorErr)
+		}
+	})
+	t.Run("JPEG and 1:1", func(t *testing.T) {
+		c := connected("1:1")
+		c.values["imageformat"] = "Large Fine JPEG"
+		check(t, c, []string{"imageformat=RAW", "aspectratio=3:2"}, []float64{1, 5})
+		if c.values["imageformat"] != "RAW" || c.values["aspectratio"] != "3:2" {
+			t.Errorf("the camera is at %q and %q", c.values["imageformat"], c.values["aspectratio"])
+		}
+	})
+	t.Run("no sensor size leaves the ratio alone", func(t *testing.T) {
+		c := ratioCamera("1:1")
+		d := check(t, c, nil, []float64{1})
+		if d.sensorErr == nil {
+			t.Error("no error for the sensor size")
+		}
+	})
+	for name, refusal := range map[string]error{
+		"the camera refuses":   errors.New("refused"),
+		"the camera goes away": gpError("set aspectratio", -52),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := connected("1:1")
+			c.writeErr = refusal
+			d := check(t, c, []string{"aspectratio=3:2"}, []float64{1, 5})
+			if d.sensor != image.Pt(5184, 3456) || d.sensorErr != nil {
+				t.Errorf("the sensor is %v, %v", d.sensor, d.sensorErr)
+			}
+		})
+	}
+	t.Run("no such setting", func(t *testing.T) {
+		c := connected("1:1")
+		delete(c.choices, "aspectratio")
+		check(t, c, nil, []float64{1, 5})
+	})
+	t.Run("RAW can't be set", func(t *testing.T) {
+		c := connected("1:1")
+		c.values["imageformat"] = "Large Fine JPEG"
+		c.writeErr = errors.New("refused")
+		d := unopened(t)
+		defer d.Close()
+		err := d.afterConnect(c.read, c.write, noLog)
+		onlyError(t, err, nil)
+		if !errors.Is(err, c.writeErr) || err.Error() != "could not set the camera to RAW: refused" {
+			t.Errorf("got %v", err)
+		}
+		if !slices.Equal(c.writes, []string{"imageformat=RAW"}) {
+			t.Errorf("wrote %q", c.writes)
 		}
 	})
 }
@@ -1554,6 +1833,60 @@ func TestUnplug(t *testing.T) {
 	t.Logf("Close() took %v: %v", time.Since(start).Round(time.Millisecond), err)
 }
 
+// TestRatioSetAtOpen needs a T3i on USB and COINBENCH_CAMERA=open. It sets the
+// aspect ratio to 1:1 and wants the next Open() to set it back to 3:2, read in
+// a new connection.
+func TestRatioSetAtOpen(t *testing.T) {
+	if useUSB(t) != "open" {
+		t.Skip("COINBENCH_CAMERA is not open")
+	}
+	const restore = "the camera may still be at 1:1, put it back with: gphoto2 --set-config aspectratio=3:2"
+	cam, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := cam.(*driver)
+	err = writeWhenReady(d.setConfig, "aspectratio", "1:1")
+	ratio, _, readErr := d.config("aspectratio")
+	if closeErr := cam.Close(); closeErr != nil {
+		t.Errorf("Close: %v", closeErr)
+	}
+	if err != nil || readErr != nil || ratio != "1:1" {
+		t.Fatalf("set 1:1: %v, read %q, %v. %s", err, ratio, readErr, restore)
+	}
+
+	start := time.Now()
+	cam, err = Open()
+	took := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		t.Fatalf("%v. %s", err, restore)
+	}
+	t.Logf("Open() with the set took %v", took)
+	if err := cam.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+
+	ratio, err = ratioInNewConnection()
+	if err != nil || ratio != "3:2" {
+		t.Errorf("after Open(): got %q, %v in a new connection, want 3:2. %s", ratio, err, restore)
+	}
+}
+
+// ratioInNewConnection reads the aspect ratio in a connection that sets
+// nothing. Not with Open(), which would set it again if the last set was lost.
+func ratioInNewConnection() (string, error) {
+	d, err := newDriver()
+	if err != nil {
+		return "", err
+	}
+	defer d.Close()
+	if err := d.connect(); err != nil {
+		return "", err
+	}
+	ratio, _, err := d.config("aspectratio")
+	return ratio, err
+}
+
 // TestOpen needs a T3i on USB, or none. Set COINBENCH_CAMERA to what to expect:
 // open, none or busy. Busy means that Open() can't take it back from gvfs either.
 func TestOpen(t *testing.T) {
@@ -1608,6 +1941,18 @@ func checkOpened(t *testing.T, cam camera.Camera) {
 		t.Errorf("Model: %q, %v", model, err)
 	}
 	t.Log(model)
+	// The T3i has the setting and a choice for its sensor. A camera without
+	// them needs this relaxed.
+	d, ok := cam.(*driver)
+	if !ok {
+		t.Fatalf("Open() returned a %T", cam)
+	}
+	ratio, choices, err := d.config("aspectratio")
+	want, found := matchingRatio(choices, d.sensor)
+	t.Logf("the aspect ratio is %q of %q, the match for %v is %q", ratio, choices, d.sensor, want)
+	if err != nil || !found || ratio != want {
+		t.Errorf("the aspect ratio: got %q, %v, want %q", ratio, err, want)
+	}
 	for i := range 2 {
 		if err := cam.Close(); err != nil {
 			t.Errorf("Close %d: %v", i+1, err)

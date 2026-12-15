@@ -77,11 +77,13 @@ import (
 	"fmt"
 	"image"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/jlegate/coinbench/internal/camera"
@@ -104,8 +106,9 @@ type driver struct {
 	sensorErr error
 }
 
-// Open connects to the camera on USB and sets it to RAW. There has to be
-// exactly one. If gvfs has mounted it, Open() unmounts it first.
+// Open connects to the camera on USB, sets it to RAW and sets its aspect ratio
+// to the sensor's shape. There has to be exactly one. If gvfs has mounted it,
+// Open() unmounts it first.
 func Open() (camera.Camera, error) {
 	return openFreed(openOnce, func(port string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), gioTimeout)
@@ -143,12 +146,10 @@ func openOnce() (camera.Camera, string, error) {
 		_ = d.Close()
 		return nil, d.port, err
 	}
-	if err := useRAW(d.config, d.setConfig); err != nil {
+	if err := d.afterConnect(d.config, d.setConfig, log.text); err != nil {
 		_ = d.Close()
 		return nil, d.port, err
 	}
-	// Only magnifying needs it, so a camera that doesn't say can still be used.
-	d.sensor, d.sensorErr = sensorSize(d.config, log.text)
 	return d, d.port, nil
 }
 
@@ -384,6 +385,69 @@ func useRAW(read readFunc, write writeFunc) error {
 	return nil
 }
 
+// matchingRatio returns the choice, such as "3:2", that is nearest to the
+// sensor's shape, if one is within 1 percent of it. Of equal ones the first wins.
+func matchingRatio(choices []string, sensor image.Point) (string, bool) {
+	if sensor.X <= 0 || sensor.Y <= 0 {
+		return "", false
+	}
+	shape := float64(sensor.X) / float64(sensor.Y)
+	best, bestOff := "", math.Inf(1)
+	for _, choice := range choices {
+		w, h, _ := strings.Cut(choice, ":")
+		width, wErr := strconv.Atoi(w)
+		height, hErr := strconv.Atoi(h)
+		if wErr != nil || hErr != nil || width <= 0 || height <= 0 {
+			continue
+		}
+		off := math.Abs(float64(width)/float64(height)-shape) / shape
+		if off < bestOff {
+			best, bestOff = choice, off
+		}
+	}
+	if bestOff > 0.01 {
+		return "", false
+	}
+	return best, true
+}
+
+// useSensorRatio sets the aspect ratio to the sensor's shape. At another one a
+// Canon EOS keeps 5x inside its cropped picture, away from the frame's edges.
+func useSensorRatio(read readFunc, write writeFunc, sensor image.Point) error {
+	ratio, choices, err := read("aspectratio")
+	if err != nil {
+		return fmt.Errorf("could not set the aspect ratio: %w", err)
+	}
+	want, ok := matchingRatio(choices, sensor)
+	if !ok {
+		return fmt.Errorf("could not set the aspect ratio: none of %q has the shape of %dx%d", choices, sensor.X, sensor.Y)
+	}
+	if ratio == want {
+		return nil
+	}
+	if err := writeWhenReady(write, "aspectratio", want); err != nil {
+		return fmt.Errorf("could not set the aspect ratio to %s: %w", want, err)
+	}
+	return nil
+}
+
+// busyTries is how often writeWhenReady() writes while the camera is busy,
+// busyWait how long it waits in between.
+const busyTries = 5
+
+var busyWait = 100 * time.Millisecond
+
+// writeWhenReady writes a setting, and again while the camera answers busy.
+// Right after connecting, the camera can refuse a write as busy.
+func writeWhenReady(write writeFunc, name, value string) error {
+	err := write(name, value)
+	for try := 1; try < busyTries && errors.Is(err, errCameraBusy); try++ {
+		time.Sleep(busyWait)
+		err = write(name, value)
+	}
+	return err
+}
+
 // sensorSize finds the size of the whole frame in sensor pixels. Canon EOS
 // cameras report it with their focus info. libgphoto2 2.5.31 and older put it
 // in the setting focusinfo, and later ones only in the debug line that
@@ -401,6 +465,21 @@ func sensorSize(read readFunc, logged func() string) (image.Point, error) {
 		return image.Point{}, err
 	}
 	return image.Point{}, fmt.Errorf("no sensor size in focusinfo %.60q or in the log", info)
+}
+
+// afterConnect sets up a camera that has just connected. logged() is the focus
+// log of connecting, see sensorSize().
+func (d *driver) afterConnect(read readFunc, write writeFunc, logged func() string) error {
+	if err := useRAW(read, write); err != nil {
+		return err
+	}
+	// Only magnifying needs it, so a camera that doesn't say can still be used.
+	d.sensor, d.sensorErr = sensorSize(read, logged)
+	// The ratio only matters at the edges of 5x, so a camera that can't be set
+	// still connects. One that went away is found by Model(), which the
+	// session calls next, as for sensorSize(). #65 will log the error.
+	_ = useSensorRatio(read, write, d.sensor)
+	return nil
 }
 
 // MagnificationChoices has to know that a Canon EOS has 5x. libgphoto2 doesn't say.
@@ -693,6 +772,10 @@ func choose(found []entry) (int, error) {
 		len(names), strings.Join(names, ", "))
 }
 
+// errCameraBusy is libgphoto2's GP_ERROR_CAMERA_BUSY: the camera is still
+// doing something else, so the call may work if made again.
+var errCameraBusy = errors.New("the camera is not ready")
+
 // gpError turns a libgphoto2 result into an error. Only failures are negative.
 func gpError(doing string, rc int) error {
 	if rc >= C.GP_OK {
@@ -704,6 +787,8 @@ func gpError(doing string, rc int) error {
 		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, camera.ErrBusy, rc, text)
 	case C.GP_ERROR_IO_USB_FIND:
 		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, camera.ErrDisconnected, rc, text)
+	case C.GP_ERROR_CAMERA_BUSY:
+		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, errCameraBusy, rc, text)
 	}
 	return fmt.Errorf("%s: libgphoto2 error %d: %s", doing, rc, text)
 }
