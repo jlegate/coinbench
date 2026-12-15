@@ -53,6 +53,11 @@
         <label><input type="radio" name="side" value="obverse" checked> Obverse</label>
         <label><input type="radio" name="side" value="reverse"> Reverse</label>
       </fieldset>
+      <label for="profile">Profile</label>
+      <!-- The script adds the saved profiles. -->
+      <select id="profile" autocomplete="off" aria-describedby="profile-note">
+        <option value="">None, plain JPEG</option>
+      </select>
       <button id="take-photo" aria-describedby="slow-note">Take photo</button>
       <span id="slow-note" role="status"></span>
       <p id="question" hidden>
@@ -61,7 +66,9 @@
         <button id="keep" type="button" aria-describedby="question-text">Keep it</button>
       </p>
     </fieldset>
-    <!-- Outside the box, as the box hides when coinbench or the camera goes away. -->
+    <!-- Outside the box, as the box hides when coinbench or the camera goes away. A
+         screen reader doesn't read out what is written while it is hidden. -->
+    <p id="profile-note" role="status"></p>
     <p id="photo-note" role="status"></p>
   </form>
   <!-- Clips the picture when the page enlarges it. -->

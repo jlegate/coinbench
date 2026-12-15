@@ -20,6 +20,8 @@ const magnifyNote = document.getElementById("magnify-note");
 const photoForm = document.getElementById("photo-form");
 const photo = document.getElementById("photo");
 const coinID = document.getElementById("coin-id");
+const profile = document.getElementById("profile");
+const profileNote = document.getElementById("profile-note");
 const takeButton = document.getElementById("take-photo");
 const slowNote = document.getElementById("slow-note");
 const question = document.getElementById("question");
@@ -269,11 +271,21 @@ function giveFocusBack() {
   focused = null;
 }
 
-// A screen reader reads the note out each time it is written.
-function showPhotoNote(note) {
-  if (photoNote.textContent !== note) {
-    photoNote.textContent = note;
+// showPhotoNote shows each text on a line of its own. A screen reader reads the
+// note out each time it is written.
+function showPhotoNote(...lines) {
+  const shown = Array.from(photoNote.children, (line) => line.textContent);
+  if (lines.join("\n") === shown.join("\n")) {
+    return;
   }
+  photoNote.replaceChildren(
+    ...lines.map((text) => {
+      const line = document.createElement("span");
+      line.textContent = text;
+      line.classList.toggle("warning", text.startsWith("Warning: "));
+      return line;
+    }),
+  );
 }
 
 // setRunning takes the job that a status names.
@@ -283,7 +295,7 @@ function setRunning(job) {
     showPhotoNote(anotherPhoto);
   }
   if (!job && photoNote.textContent === anotherPhoto) {
-    showPhotoNote("");
+    showPhotoNote();
   }
   running = job;
   showBusy();
@@ -296,7 +308,7 @@ async function takePhoto(request) {
   showBusy();
   question.hidden = true;
   showPhotoNote("Taking the photo");
-  const { note, body, sent } = await capture(request);
+  const { lines, body, sent } = await capture(request);
   // What a status said was about this photo, unless the answer names another.
   // Without a capture sent it may be about another page's.
   if (sent) {
@@ -305,16 +317,17 @@ async function takePhoto(request) {
   }
   taking = false;
   showBusy();
-  showPhotoNote(note);
+  showPhotoNote(...lines);
   if (body?.exists) {
     asked = request;
-    questionText.textContent = `${body.exists} is already there.`;
+    const jpeg = request.profile ? `a JPEG with the profile ${request.profile}` : "a plain JPEG";
+    questionText.textContent = `${body.exists} is already there. Replace it with a new photo and ${jpeg}?`;
     question.hidden = false;
     document.getElementById("keep").focus();
   }
 }
 
-// capture returns the note for what became of the photo, whether the capture
+// capture returns the note's lines for what became of the photo, whether the capture
 // was sent, and the server's answer if there is one.
 async function capture(request) {
   for (const id of [...waiting.keys()]) {
@@ -324,10 +337,10 @@ async function capture(request) {
   try {
     const refused = await Promise.all(sending);
     if (refused.includes(true)) {
-      return { note: "Not taken: the exposure could not be changed" };
+      return { lines: ["Not taken: the exposure could not be changed"] };
     }
   } catch {
-    return { note: "Not taken: coinbench stopped answering" };
+    return { lines: ["Not taken: coinbench stopped answering"] };
   }
   try {
     const response = await fetch("/api/captures", {
@@ -336,13 +349,63 @@ async function capture(request) {
     });
     const body = await response.json();
     if (!response.ok) {
-      return { note: body.exists ? "" : `Not saved: ${body.error}`, body, sent: true };
+      return { lines: body.exists ? [] : [`Not saved: ${body.error}`], body, sent: true };
     }
-    const saved = `Saved ${body.file} in ${body.folder}`;
-    const af = ". The lens is on AF, so the camera may have refocused. Set it to MF.";
-    return { note: body.af ? saved + af : saved, body, sent: true };
+    return { lines: savedLines(body), body, sent: true };
   } catch {
-    return { note: "coinbench stopped answering. The photo may still have been saved.", sent: true };
+    return { lines: ["coinbench stopped answering. The photo may still have been saved."], sent: true };
+  }
+}
+
+// savedLines returns the note's lines for a photo that was saved, with or
+// without a JPEG.
+function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpegError, whiteBalance, profile }) {
+  const lines = [`Saved ${jpeg ? `${file} and ${jpeg}` : file} in ${folder}`];
+  if (af) {
+    lines.push("Warning: the lens is on AF, so the camera may have refocused. Set it to MF.");
+  }
+  if (exposureError !== undefined) {
+    lines.push(exposureLine(profile, exposureError));
+  }
+  if (large) {
+    lines.push("Warning: that is a lot. The light or the camera may have moved.");
+  }
+  if (clipped) {
+    lines.push("Warning: no JPEG. The sampling region is clipped, so the photo is too bright to correct.");
+  } else if (jpegError) {
+    lines.push(`No JPEG: ${jpegError}`);
+  }
+  if (whiteBalance === "none") {
+    lines.push("Warning: the camera's white balance could not be read, so the colors are the sensor's.");
+  }
+  return lines;
+}
+
+// stops is over 0 when the photo is too dark.
+function exposureLine(profile, stops) {
+  const background = `With the profile ${profile} the background was`;
+  const off = Math.abs(stops).toFixed(2);
+  if (off === "0.00") {
+    return `${background} on target`;
+  }
+  return `${background} ${off} ${off > 1 ? "stops" : "stop"} too ${stops > 0 ? "dark" : "bright"}`;
+}
+
+// readProfiles fills the dropdown, once. Photos work without it.
+async function readProfiles() {
+  const problem = (reason) => {
+    profileNote.textContent = `Only plain JPEGs: ${reason}. Load the page again to retry.`;
+  };
+  try {
+    const response = await fetch("/api/profiles");
+    const body = await response.json();
+    if (!response.ok) {
+      problem(body.error);
+      return;
+    }
+    profile.append(...body.profiles.map((name) => new Option(name, name)));
+  } catch {
+    problem("the list of profiles could not be read");
   }
 }
 
@@ -535,10 +598,11 @@ frame.addEventListener("click", (event) => {
 // Enter in the id field submits the form too.
 photoForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  takePhoto({ id: coinID.value, side: photoForm.elements.side.value });
+  // Without a profile the request has none.
+  takePhoto({ id: coinID.value, side: photoForm.elements.side.value, profile: profile.value || undefined });
 });
 
-// The question is about the id and the side that it names.
+// The question is about the id, the side and the profile of its photo.
 photoForm.addEventListener("input", () => {
   question.hidden = true;
 });
@@ -760,4 +824,5 @@ document.getElementById("start").addEventListener("click", () => {
   paused.hidden = true;
 });
 
+readProfiles();
 update();
