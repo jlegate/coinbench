@@ -162,6 +162,12 @@ func startChrome(t *testing.T) *page {
 // openPage opens the server's page in a Chrome of its own.
 func openPage(t *testing.T, ts *testServer) *page {
 	t.Helper()
+	return openPageWith(t, ts, "")
+}
+
+// openPageWith also runs script before the page's own.
+func openPageWith(t *testing.T, ts *testServer, script string) *page {
+	t.Helper()
 	p := startChrome(t)
 	var tab struct {
 		ID string `json:"targetId"`
@@ -174,7 +180,7 @@ func openPage(t *testing.T, ts *testServer) *page {
 	p.tab = attached.ID
 	// Without Page.enable Chrome doesn't run the script.
 	p.call("Page.enable", nil, nil)
-	p.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": clock}, nil)
+	p.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": clock + script}, nil)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/", ts.port)
 	var opened struct {
@@ -274,12 +280,13 @@ func (p *page) shows() string {
 		paused: document.getElementById("paused").checkVisibility(),
 		exposure: document.getElementById("exposure").checkVisibility(),
 		magnify: document.getElementById("magnify").checkVisibility(),
+		photo: document.getElementById("photo").checkVisibility(),
 	})`)
 }
 
 const (
-	watching = `{"camera":"Fake camera","live":true,"paused":false,"exposure":true,"magnify":true}`
-	paused   = `{"camera":"Fake camera","live":false,"paused":true,"exposure":false,"magnify":false}`
+	watching = `{"camera":"Fake camera","live":true,"paused":false,"exposure":true,"magnify":true,"photo":true}`
+	paused   = `{"camera":"Fake camera","live":false,"paused":true,"exposure":false,"magnify":false,"photo":false}`
 )
 
 func (p *page) waitShows(want string) {
@@ -334,7 +341,7 @@ func TestPageAfterARestart(t *testing.T) {
 
 	ts.shutDown(t)
 	p.passTime(time.Second)
-	p.wantShows("with coinbench stopped", `{"camera":"coinbench is not running","live":false,"paused":false,"exposure":false,"magnify":false}`)
+	p.wantShows("with coinbench stopped", `{"camera":"coinbench is not running","live":false,"paused":false,"exposure":false,"magnify":false,"photo":false}`)
 
 	second := camera.NewFake()
 	restarted := startServerOn(t, ts.port, cameras(second))
@@ -392,11 +399,25 @@ func (p *page) wantPaused(fake *camera.Fake, when string) {
 
 func TestPagePauses(t *testing.T) {
 	t.Parallel()
-	p, fake := watchingPage(t)
+	p, ts, cam := photoPage(t)
+	p.typeID("1")
+	p.click("take-photo")
+	saved := ts.savedNote("1-obverse.dng")
+	p.waitPhotoNote("after a photo", saved)
 	p.passTime(idleLimit - time.Millisecond)
 	p.wantShows("1 ms before the limit", watching)
 	p.passTime(time.Millisecond)
-	p.wantPaused(fake, "at the limit")
+	p.wantPaused(cam.Fake, "at the limit")
+	p.wantPhotoNote("at the limit", saved)
+
+	// Another page's photo leaves the note of a paused page as it is.
+	letGo := hold(t, cam)
+	answer := ts.captureLater(captureOf("2", "obverse", false))
+	cam.waitPhotos(t, 2)
+	p.passTime(time.Second)
+	p.wantPhotoNote("paused, during another page's photo", saved)
+	letGo()
+	wantCode(t, answer, http.StatusCreated)
 }
 
 func TestInputStartsTheTimeOver(t *testing.T) {
@@ -465,9 +486,9 @@ func TestPausedPageWhenTheCameraComesBack(t *testing.T) {
 	first.Disconnect()
 	ts.waitStatus(t, "", `{"camera":{"connected":false,"error":"camera disconnected"}}`)
 	p.passTime(idleLimit - time.Millisecond)
-	p.wantShows("without a camera", `{"camera":"`+noCamera+`","live":false,"paused":false,"exposure":false,"magnify":false}`)
+	p.wantShows("without a camera", `{"camera":"`+noCamera+`","live":false,"paused":false,"exposure":false,"magnify":false,"photo":false}`)
 	p.passTime(time.Millisecond)
-	p.wantShows("at the limit without a camera", `{"camera":"`+noCamera+`","live":false,"paused":true,"exposure":false,"magnify":false}`)
+	p.wantShows("at the limit without a camera", `{"camera":"`+noCamera+`","live":false,"paused":true,"exposure":false,"magnify":false,"photo":false}`)
 
 	plugIn <- second
 	ts.waitStatus(t, "", connected)
@@ -861,7 +882,7 @@ func TestBusyCamera(t *testing.T) {
 	cam.fail = errBusy
 	p := openPage(t, startConnected(t, cam))
 	// The controls stay away until a read has been answered.
-	p.waitShows(`{"camera":"Fake camera","live":true,"paused":false,"exposure":false,"magnify":true}`)
+	p.waitShows(`{"camera":"Fake camera","live":true,"paused":false,"exposure":false,"magnify":true,"photo":true}`)
 	cam.set(func() { cam.fail = nil })
 	p.passTime(time.Second)
 	p.waitExposure("with the camera free", "100 1/60 8", "")

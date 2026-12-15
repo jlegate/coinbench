@@ -98,6 +98,12 @@ func startServerOn(t *testing.T, port int, open func() (camera.Camera, error)) *
 // startServerIn saves photos in dir.
 func startServerIn(t *testing.T, port int, dir string, open func() (camera.Camera, error)) *testServer {
 	t.Helper()
+	return startServerGrace(t, port, dir, open, time.Minute)
+}
+
+// startServerGrace gives a running photo jobGrace to end on shutdown.
+func startServerGrace(t *testing.T, port int, dir string, open func() (camera.Camera, error), jobGrace time.Duration) *testServer {
+	t.Helper()
 	sess := newSession(t, open)
 	ln, err := Listen(port)
 	if err != nil {
@@ -114,7 +120,7 @@ func startServerIn(t *testing.T, port int, dir string, open func() (camera.Camer
 		done:    make(chan error, 1),
 	}
 	go func() {
-		ts.done <- ts.server.Serve(ctx, ln, time.Minute)
+		ts.done <- ts.server.Serve(ctx, ln, jobGrace)
 	}()
 	t.Cleanup(func() {
 		cancel()

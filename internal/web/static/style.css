@@ -27,9 +27,29 @@ h1 {
   cursor: crosshair;
 }
 
+/* A click does nothing while a photo is taken. */
+#frame.busy {
+  cursor: wait;
+}
+
 #exposure,
-#magnify {
+#magnify,
+#photo {
   margin: 1rem 0;
+}
+
+#side {
+  display: inline-block;
+  margin: 0 1rem;
+  padding: 0;
+  border: none;
+}
+
+/* In the line with the sides. */
+#side legend {
+  float: left;
+  margin-right: 0.5rem;
+  padding: 0;
 }
 
 #exposure label ~ label {
@@ -38,8 +58,17 @@ h1 {
 
 #exposure-note,
 #cant-magnify,
-#magnify-note {
+#magnify-note,
+#question {
   margin: 0.5rem 0 0;
+}
+
+#slow-note {
+  margin-left: 0.5rem;
+}
+
+#photo-note {
+  margin: 0 0 1rem;
 }
 
 #levels button {

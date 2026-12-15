@@ -1,7 +1,7 @@
 # coinbench design
 
-Status: in progress. Live view, the exposure controls and the magnified view work. The
-rest, such as taking photos, is still planned.
+Status: in progress. Live view, the exposure controls, the magnified view and RAW photos
+work. The rest, such as the JPEGs and calibration, is still planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -461,7 +461,8 @@ half a photo. The photo record has the same name, ending in `.json`.
 
 Spaces around the coin id are dropped. It can't be empty or contain path separators or
 `..`, and the name without its ending can be 240 bytes at most. You have to
-confirm before coinbench replaces an existing photo.
+confirm before coinbench replaces an existing photo: the page asks, with the file's name,
+and replaces it only with `Replace it`.
 
 ### Making a JPEG later
 
@@ -547,11 +548,12 @@ time is never in it.
 
 A page that shows live view reads the settings again every second. That is how it notices
 that the mode dial was turned, that another page changed a value, or that another lens or
-camera brought other choices. A paused page doesn't ask the camera for anything. The page shows
-each step at once, but sends a dropdown's value only once it has stayed for a quarter of a
-second. So a held arrow key or fast clicks send one change, and live view goes on. If the
-camera refuses a change, the page says why and goes back to what the camera has. A value that
-can't be chosen, such as bulb, is shown until you choose another.
+camera brought other choices. A paused page doesn't ask the camera for anything, and no page
+reads the settings or the view while a photo is taken. The page shows each step at once, but
+sends a dropdown's value only once it has stayed for a quarter of a second. So a held arrow
+key or fast clicks send one change, and live view goes on. If the camera refuses a change,
+the page says why and goes back to what the camera has. A value that can't be chosen, such
+as bulb, is shown until you choose another.
 
 Above the picture is a button for each magnification: the whole frame, each one that the
 camera offers, and one more at twice the camera's highest. That last one is the page's
@@ -576,6 +578,24 @@ as it is. Once a page has read the view, its buttons don't move the camera away 
 another page has put it. Before that read, they can move it back to where this page last
 had it. The picture has the same width at every magnification, whatever size the camera's
 frames have.
+
+The box "Photo", between the magnification and the picture, has the coin id, obverse or
+reverse, and `Take photo`. Enter in the id field takes the photo too. The id and the side
+stay as they are after a photo. Below the box a note says what became of the photo: the
+file and the folder, the server's reason, or a warning when the lens was on AF. The note
+stays when the box hides, such as when coinbench stops during a photo. If coinbench stops
+answering, the note says that the photo may still have been saved.
+
+While a photo is taken, on every open page, the exposure controls, the magnification
+buttons, a click on the picture and `Take photo` are disabled. A page knows of its own
+photo from its request, and of another page's from `running` in the status. Another page's
+photo shows as `A photo is being taken`, and a press during it as `Not saved: a photo is
+being taken`. A question about replacing a photo stays open, its buttons disabled until the
+other photo is done. The coin id and the side stay usable. A change of the exposure that hasn't been sent yet when
+`Take photo` is pressed is sent first, and the page waits for every change on its way. If
+the camera refuses one, no photo is taken. While the shutter's dropdown shows a value that
+the server lists in `slow`, a note beside `Take photo` says that the shutter is slow. The
+photo is taken anyway. The page has no shutter times of its own.
 
 There's no login. The server only listens on 127.0.0.1, and it checks the `Host`,
 `Origin` and `Sec-Fetch-Site` headers, since any website open in the same browser could
