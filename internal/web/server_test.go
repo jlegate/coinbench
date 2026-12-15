@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +23,8 @@ const clientTimeout = 4 * time.Second
 
 type testServer struct {
 	session *session.Session
+	server  *Server
+	dir     string // where photos go
 	port    int
 	client  *http.Client
 	stop    context.CancelFunc
@@ -85,8 +88,15 @@ func startServer(t *testing.T, open func() (camera.Camera, error)) *testServer {
 	return startServerOn(t, 0, open)
 }
 
-// startServerOn takes the port. 0 picks a free one.
+// startServerOn takes the port. 0 picks a free one. Photos go to a folder
+// that isn't there yet.
 func startServerOn(t *testing.T, port int, open func() (camera.Camera, error)) *testServer {
+	t.Helper()
+	return startServerIn(t, port, filepath.Join(t.TempDir(), "photos"), open)
+}
+
+// startServerIn saves photos in dir.
+func startServerIn(t *testing.T, port int, dir string, open func() (camera.Camera, error)) *testServer {
 	t.Helper()
 	sess := newSession(t, open)
 	ln, err := Listen(port)
@@ -96,13 +106,15 @@ func startServerOn(t *testing.T, port int, open func() (camera.Camera, error)) *
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &testServer{
 		session: sess,
+		server:  New(sess, dir),
+		dir:     dir,
 		port:    ln.Addr().(*net.TCPAddr).Port,
 		client:  &http.Client{Transport: &http.Transport{}, Timeout: clientTimeout},
 		stop:    cancel,
 		done:    make(chan error, 1),
 	}
 	go func() {
-		ts.done <- New(sess).Serve(ctx, ln)
+		ts.done <- ts.server.Serve(ctx, ln, time.Minute)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -256,6 +268,10 @@ func TestRoutes(t *testing.T) {
 		{"DELETE", "/api/settings", http.StatusMethodNotAllowed, ""},
 		{"POST", "/api/magnification", http.StatusMethodNotAllowed, ""},
 		{"DELETE", "/api/magnification", http.StatusMethodNotAllowed, ""},
+		{"PUT", "/api/captures", http.StatusMethodNotAllowed, ""},
+		{"DELETE", "/api/captures", http.StatusMethodNotAllowed, ""},
+		// "GET /" takes every GET that nothing else takes.
+		{"GET", "/api/captures", http.StatusNotFound, ""},
 	} {
 		resp, body := ts.do(t, tt.method, tt.path, nil)
 		if resp.StatusCode != tt.want {
@@ -355,7 +371,7 @@ func TestStopBeforeStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := New(sess).Serve(ctx, ln); err != nil {
+		if err := New(sess, t.TempDir()).Serve(ctx, ln, time.Minute); err != nil {
 			t.Fatalf("Serve: %v", err)
 		}
 		conn, err := net.Dial("tcp", ln.Addr().String())
@@ -375,7 +391,105 @@ func TestServeFails(t *testing.T) {
 	sess := newSession(t, openFails)
 	ctx, cancel := context.WithTimeout(t.Context(), clientTimeout)
 	defer cancel()
-	if err := New(sess).Serve(ctx, ln); err == nil {
+	if err := New(sess, t.TempDir()).Serve(ctx, ln, time.Minute); err == nil {
 		t.Error("Serve on a closed listener returned no error")
+	}
+}
+
+// A job that is not a request, such as a calibration, ends before Serve()
+// returns, but not later than jobGrace after the stop.
+func TestServeWaitsForAJob(t *testing.T) {
+	const jobGrace = 500 * time.Millisecond
+	for _, tt := range []struct {
+		name     string
+		jobTime  time.Duration // 0: the job never ends
+		wantWait time.Duration
+	}{
+		{"ends", 200 * time.Millisecond, 200 * time.Millisecond},
+		{"never ends", 0, jobGrace},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := New(newSession(t, openFails), t.TempDir())
+			ln, err := Listen(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := server.begin("calibration"); !ok {
+				t.Fatal("the slot is taken")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			began := time.Now()
+			if tt.jobTime > 0 {
+				time.AfterFunc(tt.jobTime, server.end)
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- server.Serve(ctx, ln, jobGrace)
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("Serve: %v", err)
+				}
+			case <-time.After(2 * shutdownTimeout):
+				t.Fatal("Serve didn't return")
+			}
+			if waited := time.Since(began); waited < tt.wantWait || waited > tt.wantWait+time.Second {
+				t.Errorf("Serve returned after %v, want %v", waited, tt.wantWait)
+			}
+		})
+	}
+}
+
+// hangingCamera doesn't answer a change until the test lets it.
+type hangingCamera struct {
+	*camera.Fake
+	changing chan struct{} // closed when SetSetting() is called
+	letGo    chan struct{}
+}
+
+func (c *hangingCamera) SetSetting(s camera.Setting, value string) error {
+	close(c.changing)
+	<-c.letGo
+	return nil
+}
+
+// A request that hangs is no job, so Serve() waits shutdownTimeout for it,
+// not jobGrace.
+func TestServeWaitsLessForARequest(t *testing.T) {
+	cam := &hangingCamera{
+		Fake:     camera.NewFake(),
+		changing: make(chan struct{}),
+		letGo:    make(chan struct{}),
+	}
+	ts := startConnected(t, cam)
+	defer close(cam.letGo)
+	url := fmt.Sprintf("http://127.0.0.1:%d/api/settings", ts.port)
+	go func() {
+		req, err := http.NewRequest("PUT", url, strings.NewReader(change(camera.ISO, "400")))
+		if err != nil {
+			return
+		}
+		resp, err := ts.client.Do(req)
+		if err != nil {
+			return
+		}
+		resp.Body.Close()
+	}()
+	<-cam.changing
+
+	ts.stop()
+	began := time.Now()
+	select {
+	case err := <-ts.done:
+		if err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	case <-time.After(2 * shutdownTimeout):
+		t.Fatal("Serve didn't return")
+	}
+	if waited := time.Since(began); waited < shutdownTimeout || waited > shutdownTimeout+time.Second {
+		t.Errorf("Serve returned after %v, want %v", waited, shutdownTimeout)
 	}
 }

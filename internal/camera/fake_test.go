@@ -565,3 +565,73 @@ func TestFakeShowsThePart(t *testing.T) {
 		wantShades(t, "back at 1x", shades(t, f, 1056, 704, [2]float64{0.55, 0.55}, [2]float64{0.05, 0.15}), coin, background)
 	})
 }
+
+func TestFakeAF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := NewFake()
+		for _, on := range []bool{true, false} {
+			f.SetAF(on)
+			photo, err := f.TakePhoto()
+			if err != nil || photo.AF != on {
+				t.Errorf("after SetAF(%v) the photo has AF %v, %v", on, photo.AF, err)
+			}
+		}
+	})
+}
+
+func TestFakePhotoTakesAsLongAsTheShutter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tt := range []struct {
+			shutter string
+			want    time.Duration
+		}{
+			{"2", 2 * time.Second},
+			{"1/13", time.Second / 13},
+			{"10.3", 10300 * time.Millisecond},
+		} {
+			f := NewFake()
+			if err := f.SetSetting(Shutter, tt.shutter); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			if _, err := f.TakePhoto(); err != nil {
+				t.Fatal(err)
+			}
+			if took := time.Since(start); took != tt.want {
+				t.Errorf("a photo at %s took %v, want %v", tt.shutter, took, tt.want)
+			}
+
+			boom := errors.New("boom")
+			f.Fail(boom)
+			start = time.Now()
+			if _, err := f.TakePhoto(); err != boom || time.Since(start) != 0 {
+				t.Errorf("a failing fake at %s returned %v after %v, want boom at once", tt.shutter, err, time.Since(start))
+			}
+			f.Close()
+			start = time.Now()
+			if _, err := f.TakePhoto(); err != ErrClosed || time.Since(start) != 0 {
+				t.Errorf("a closed fake at %s returned %v after %v, want ErrClosed at once", tt.shutter, err, time.Since(start))
+			}
+		}
+	})
+
+	// Without synctest, which can't wait on a mutex.
+	t.Run("the fake answers during a photo", func(t *testing.T) {
+		f := NewFake()
+		if err := f.SetSetting(Shutter, "1"); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.TakePhoto()
+		}()
+		time.Sleep(100 * time.Millisecond)
+		start := time.Now()
+		f.LiveView()
+		if took := time.Since(start); took > 500*time.Millisecond {
+			t.Errorf("LiveView() took %v during the photo", took)
+		}
+		<-done
+	})
+}

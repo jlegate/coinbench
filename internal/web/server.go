@@ -26,11 +26,22 @@ var static embed.FS
 
 type Server struct {
 	session *session.Session
+	out     string   // the folder that photos are saved in
 	streams sync.Map // the ids of the open live view streams
+
+	// The long job that runs, such as a capture, one at a time. jobDone is
+	// closed when it ends.
+	jobMu   sync.Mutex
+	job     string
+	jobDone chan struct{}
 }
 
-func New(s *session.Session) *Server {
-	return &Server{session: s}
+// New returns a server that saves photos in out.
+func New(s *session.Session, out string) *Server {
+	return &Server{
+		session: s,
+		out:     out,
+	}
 }
 
 // Listen opens the port on 127.0.0.1. Port 0 picks a free one.
@@ -43,8 +54,9 @@ func Listen(port int) (net.Listener, error) {
 }
 
 // Serve answers requests on ln until ctx is cancelled, then shuts down and
-// returns nil. It closes ln.
-func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+// returns nil. It closes ln. A long job that runs then, such as a photo, gets
+// up to jobGrace to end, its answer included.
+func (s *Server) Serve(ctx context.Context, ln net.Listener, jobGrace time.Duration) error {
 	port := ln.Addr().(*net.TCPAddr).Port
 	srv := &http.Server{
 		Handler: localOnly(port, s.routes()),
@@ -64,12 +76,20 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return err
 	case <-ctx.Done():
 	}
-	timeout, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	// A capture that starts now is refused, as its request's ctx has ended.
+	wait := shutdownTimeout
+	if s.Running() != "" {
+		wait = jobGrace
+	}
+	timeout, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	if err := srv.Shutdown(timeout); err != nil {
 		srv.Close()
 	}
 	<-served
+	// A job that is not a request, such as a calibration, gets what is left of
+	// the same limit.
+	s.Wait(timeout)
 	return nil
 }
 
@@ -85,6 +105,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("PUT /api/settings", s.changeSetting)
 	mux.HandleFunc("GET /api/magnification", s.magnification)
 	mux.HandleFunc("PUT /api/magnification", s.magnify)
+	mux.HandleFunc("POST /api/captures", s.capture)
 	mux.HandleFunc("GET /live.mjpg", s.live)
 	return mux
 }
@@ -127,6 +148,8 @@ type statusResponse struct {
 	Camera session.Status `json:"camera"`
 	// Streaming is whether the live view stream that the request names is open.
 	Streaming bool `json:"streaming,omitempty"`
+	// Running is the long job that runs, such as "capture".
+	Running string `json:"running,omitempty"`
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +157,53 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, statusResponse{
 		Camera:    s.session.Status(),
 		Streaming: streaming,
+		Running:   s.Running(),
 	})
+}
+
+// begin takes the job slot for the job name. If another job has it, begin
+// returns that job's name and false.
+func (s *Server) begin(name string) (string, bool) {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if s.job != "" {
+		return s.job, false
+	}
+	s.job = name
+	s.jobDone = make(chan struct{})
+	return name, true
+}
+
+// end frees the job slot that begin() took.
+func (s *Server) end() {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	s.job = ""
+	close(s.jobDone)
+}
+
+// Running returns the name of the long job that runs, or "".
+func (s *Server) Running() string {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	return s.job
+}
+
+// Wait returns once no long job runs, or when ctx ends.
+func (s *Server) Wait(ctx context.Context) {
+	for {
+		s.jobMu.Lock()
+		job, done := s.job, s.jobDone
+		s.jobMu.Unlock()
+		if job == "" {
+			return
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func writeError(w http.ResponseWriter, code int, err error) {

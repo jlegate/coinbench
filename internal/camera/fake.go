@@ -46,6 +46,7 @@ type Fake struct {
 	disconnected bool
 	closed       bool
 	liveView     bool
+	af           bool
 	frames       int
 	settings     map[Setting]string
 	zoom         float64
@@ -79,6 +80,13 @@ func (f *Fake) Disconnect() {
 	defer f.mu.Unlock()
 	f.disconnected = true
 	f.stop()
+}
+
+// SetAF makes the next photos report that the lens is on autofocus, or not.
+func (f *Fake) SetAF(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.af = on
 }
 
 // LiveView reports whether live view is on.
@@ -184,17 +192,24 @@ func (f *Fake) SetSetting(s Setting, value string) error {
 	return nil
 }
 
-// TakePhoto returns a small RAW file that shows a dark disc on grey. The lens
-// is on MF.
+// TakePhoto returns a small RAW file that shows a dark disc on grey. It takes
+// as long as the shutter, or no time for a shutter that doesn't read.
 func (f *Fake) TakePhoto() (Photo, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if err := f.check(); err != nil {
+		f.mu.Unlock()
 		return Photo{}, err
+	}
+	shutter, af := f.settings[Shutter], f.af
+	f.mu.Unlock()
+
+	if seconds, err := ShutterSeconds(shutter); err == nil {
+		time.Sleep(time.Duration(seconds * float64(time.Second)))
 	}
 	return Photo{
 		Data: bytes.Clone(fakePhoto()),
 		Ext:  "dng",
+		AF:   af,
 	}, nil
 }
 

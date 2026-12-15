@@ -32,7 +32,7 @@ planned.
 | Grey card | A photographic card that is known to be neutral |
 | Neutral | Equal red, green and blue, so no color tint |
 | Photo | One RAW capture. Live view frames are not photos |
-| RAW file | The CR2 file from the camera |
+| RAW file | The camera's own file, such as a CR2 |
 | Clipped | Too bright to measure, because the sensor reached its limit |
 | Stop | A doubling or halving of brightness |
 | Photo record | A small file beside each RAW file with the settings used to correct it |
@@ -126,7 +126,9 @@ These affect the design:
 - 5x opens at the position the camera has. So coinbench sends the position first and then
   asks for 5x, every time.
 - coinbench steps the shutter through the list the camera reports, and doesn't
-  calculate speeds. The list uses rounded names such as `10.3` and `0.3`.
+  calculate speeds. The list uses rounded names such as `10.3` and `0.3`. coinbench reads
+  the names as times only to tell which are slower than 1 s, and for the fake's photo. What
+  it sends is always the camera's own name.
 - With the lens on AF and libgphoto2 2.5.27, a photo takes about twice as long, 3.6 s
   against 1.9 s. By its source libgphoto2 then waits up to 2 s for a focus result. In two
   tries the focus didn't move. The camera reports its focus mode as `Manual` on MF and as
@@ -252,6 +254,11 @@ learns that the camera is gone when a frame or a command fails because of it. Wh
 nobody is watching, it checks every 5 s whether the camera is still on USB. Whenever the
 session has no camera, also at the start, it tries to connect at once. After each failed
 try it waits longer: 1 s, 2 s, 4 s, then 5 s.
+
+A photo is one command, and can take over 30 s at a slow shutter. Meanwhile no live view
+frame comes, but the stream stays open, and the status still answers at once and says that
+a capture runs. Other commands wait as usual. On Ctrl-C coinbench lets a photo that runs
+finish and saves it before it closes the camera, for up to 2 minutes.
 
 A browser doesn't tell the page that a stream has ended. So the page gives each stream
 an id and asks with the status whether it is still open. If not, it starts a new one,
@@ -422,8 +429,9 @@ There's no equivalent for dark coins. Set those by hand.
 
 When you press capture, coinbench:
 
-1. Checks the coin id, the side and the profile, and that the files don't exist yet.
-   It reports any problem before it takes the photo.
+1. Checks the coin id, the side and the profile, that it can save in the folder, and that
+   the photo isn't there yet. That is any file named `<id>-<side>` plus one ending, such as
+   `123-obverse.cr2` or `123-obverse.jpg`. It reports any problem before it takes the photo.
 2. Takes the photo and downloads the RAW file.
 3. Saves the RAW file.
 4. Measures the sampling region, then corrects and renders the photo.
@@ -432,11 +440,15 @@ When you press capture, coinbench:
 If anything fails after step 3, coinbench keeps the RAW file. Without a profile, it stops
 after step 3.
 
-coinbench names the files `<id>-obverse` and `<id>-reverse`, ending in `.cr2` and `.jpg`.
+coinbench names the files `<id>-obverse` and `<id>-reverse`, ending in the camera's own,
+such as `.cr2`, and in `.jpg`. They go to the folder that `-out` names, by default `photos`
+in the folder that coinbench was started in. coinbench makes the folder with the first
+photo.
 It writes to a temporary file and then renames it, so an interrupted save doesn't leave
 half a photo. The photo record has the same name, ending in `.json`.
 
-A coin id can't be empty or contain path separators or `..`. You have to
+Spaces around the coin id are dropped. It can't be empty or contain path separators or
+`..`, and the name without its ending can be 240 bytes at most. You have to
 confirm before coinbench replaces an existing photo.
 
 ### Making a JPEG later
@@ -478,7 +490,7 @@ sharper. To focus, move the camera until the number peaks.
 
 | Endpoint | Does |
 |---|---|
-| `GET /api/status` | Camera, battery, warnings, what's running, whether the page's stream is open |
+| `GET /api/status` | Camera, what's running, whether the page's stream is open. Battery and warnings are planned |
 | `GET /live.mjpg` | Live view as MJPEG |
 | `GET`, `PUT /api/settings` | Exposure settings and the allowed choices |
 | `GET`, `PUT /api/magnification` | What live view shows, and changing it |
@@ -490,8 +502,24 @@ sharper. To focus, move the camera until the number peaks.
 | `POST`, `DELETE /api/calibration` | Start or cancel calibration |
 
 The details will settle as each part is built. Bad input returns 400. Anything that
-would overwrite a file or profile, or start while a capture or calibration is
-running, returns 409.
+would overwrite a file or profile returns 409, and so does a capture while a capture is
+running. A start while a calibration is running will too.
+
+`GET /api/status` has `"running": "capture"` while a photo is taken, and no `running`
+otherwise.
+
+`POST /api/captures` takes `{"id": "123", "side": "obverse", "replace": false}`, where
+`replace` can be left out. It answers when the RAW file is saved, with 201 and
+`{"file": "123-obverse.cr2", "folder": "/home/me/photos"}`, and `"af": true` when the lens
+was on AF. It checks everything it can before the photo. A bad id or side is 400. Another
+capture that runs is 409 at once, with `"running": "capture"` in the answer. No camera, or
+a camera that stays busy for 3 s, is 503. A folder that can't be made or written is 500. A
+photo that is there already is 409 with `"exists": "123-obverse.cr2"` in the answer, and
+`replace` replaces it. The mode dial off M is 409. If the photo fails it's 500 with the
+driver's reason, and if it was taken but not saved, 500 with
+`the photo was taken but not saved as` and the reason. A photo that has started is saved
+even when the browser leaves. A capture that waits for its turn while coinbench stops is
+503 and never taken.
 
 The exposure controls are a dropdown each for the ISO, the shutter and the aperture, with the
 camera's own names for the values. Two buttons beside each go to the next darker or brighter
@@ -500,7 +528,10 @@ the camera reports, whatever is in them. `GET /api/settings` returns each value 
 choices. `PUT /api/settings` takes one change, such as
 `{"setting": "shutter", "value": "1/60"}`. A setting or a value that the camera doesn't have
 returns 400, and the mode dial off M returns 409. Without a camera it's 503, also when the
-camera is busy with something else for more than 3 s.
+camera is busy with something else for more than 3 s. The shutter's part of
+`GET /api/settings` also has `slow`, the choices that are slower than 1 s, such as
+`"slow": ["30", "25"]`. It's left out when there are none, and a name that doesn't read as a
+time is never in it.
 
 A page that shows live view reads the settings again every second. That is how it notices
 that the mode dial was turned, that another page changed a value, or that another lens or
@@ -544,7 +575,7 @@ still work.
 - The fake camera serves generated frames and photos, and can fail or disconnect on
   demand. Its frames show a coin on a grid with a cross in the middle, and when
   magnified, the part that was asked for. The tests run everything above the
-  driver against it, with the race detector on.
+  driver against it, with the race detector on. Its photo takes as long as its shutter.
 - The correction math is plain Go, tested with known inputs. Clipped, black and zero
   measurements have to return errors, never infinity or NaN.
 - The LibRaw tests generate a small DNG with known values, because a real RAW file is too
