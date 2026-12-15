@@ -113,6 +113,7 @@ Measured on a T3i with firmware 1.0.2:
 | Live view | 1056x704 JPEG, 22 to 27 frames per second. The first frame takes about 1.4 s |
 | Magnified view | 1024x680 at 5x, a fifth of the frame each way. Asking for 10x returns the same picture |
 | Magnified position | Top left corner of the area, in sensor pixels. The picture starts within about 15 pixels of it |
+| Aspect ratio | 3:2, 4:3, 16:9 or 1:1. At any but 3:2, 5x stays inside the cropped picture, up to 0.17 of the frame away from the place asked for. The sensor size and the RAW file stay the same. A gphoto2 run that sets it takes no longer than one that reads it |
 | Changing the view | No frames for about 0.5 s. The frame before that can still show the old view |
 | After live view was off | 1x again. The camera still has the last position |
 | Shutter | 30 s to 1/4000 in 1/3 stops, changed in under 50 ms during live view |
@@ -170,6 +171,10 @@ camera can't be set to RAW, the page says so and coinbench keeps trying. For now
 coinbench only works with Canon EOS cameras. On other makes libgphoto2 has other names for
 the image format, the mode dial, where photos go and the focus mode.
 
+coinbench also sets the camera's aspect ratio to the shape of the sensor, and leaves it so (see
+Magnified live view). That only changes the camera's own JPEGs and its screen, not a RAW
+file. If the ratio can't be set, coinbench connects anyway.
+
 With more than one camera on USB, the page names them. coinbench connects once only one
 is left.
 
@@ -188,6 +193,12 @@ refuses to read or change them, and says that the dial is not on M.
 Live view shows the whole frame or a part of it. The driver says how far the camera can
 magnify. coinbench asks for a magnification, which can be a decimal such as 5.9, and for the
 place that should be in the middle, in fractions of the frame. Near an edge the part is moved to stay inside the frame.
+
+A Canon EOS keeps a magnified part inside the picture of its aspect ratio, which can be a
+crop of the frame. So each time it connects, coinbench sets the aspect ratio to the choice
+nearest the shape of the sensor, if one is within 1 percent of it. If the camera has no such
+setting, no choice is near enough, or it refuses, 5x still works, but near an edge it can
+show a part further in than coinbench says.
 
 Live view shows the whole frame each time it comes on, so also after nobody was watching. It
 can only be magnified while it is on.
