@@ -120,7 +120,7 @@ Measured on a T3i with firmware 1.0.2:
 | ISO | Full stops, 100 to 12800 |
 | Photo | About 25 MB, 1.7 to 1.9 s on MF including the transfer. 34 s at the slowest shutter, 30 s |
 | A photo during 5x | Live view stays on and goes back to 1x. coinbench sends the position and 5x again, and live view moves again after about 0.6 s |
-| Repeatability | Repeated photos differ by up to 0.07 stop |
+| Repeatability | Ten photos of one scene differ by up to 0.09 stop, standard deviation 0.03, the whole frame together |
 
 These affect the design:
 
@@ -129,8 +129,8 @@ These affect the design:
   asks for 5x, every time.
 - coinbench steps the shutter through the list the camera reports, and doesn't
   calculate speeds. The list uses rounded names such as `10.3` and `0.3`. coinbench reads
-  the names as times only to tell which are slower than 1 s, and for the fake's photo. What
-  it sends is always the camera's own name.
+  the names as times only to rank them, to tell which are slower than 1 s, and for the
+  fake's photo. What it sends is always the camera's own name.
 - With the lens on AF and libgphoto2 2.5.27, a photo takes about twice as long, 3.6 s
   against 1.9 s. By its source libgphoto2 then waits up to 2 s for a focus result. In two
   tries the focus didn't move. The camera reports its focus mode as `Manual` on MF and as
@@ -361,17 +361,35 @@ Calibrate when the light or the camera has moved. coinbench then repeats these s
 1. Take a photo and measure the sampling region.
 2. Work out `error = log2(target / green)`, in stops.
 3. Stop if the error is within tolerance.
-4. Move the shutter by the error, rounded to the nearest step.
+4. Move the shutter to the value in the camera's list that is nearest to the time the error
+   asks for, and at least one place.
 
 If the sampling region is clipped, coinbench can't measure it. It makes the shutter one stop
 faster and tries again.
 
 coinbench doesn't change the ISO or the aperture. The tolerance defaults to 0.2 stop and
-can't go lower: 1/3 stop steps can leave an error of up to 1/6 stop, and photos vary a
-little on top of that.
+can't go lower. A tolerance of 0.2 means up to 0.2 stop too dark or too bright. The shutter
+only has the camera's values, so some error always stays, and photos vary a little on top
+of that. So at 0.2 one more photo can be needed, and a camera with steps of 1/2 stop may not
+settle at all.
 
-Calibration fails if it takes too many photos or the shutter runs out of range. The
-profile then stays as it was.
+Calibration never uses a shutter slower than 1 s. If the background needs more, it tries 1 s
+and then fails with "the light is too dim". The answer is more light, a wider aperture or a
+higher ISO, since coinbench doesn't change those two. If the shutter is slower than 1 s when
+calibration starts, it starts at 1 s.
+
+Calibration fails when:
+
+- it has taken 10 photos, which takes about a minute. The message says how close it got.
+- the sampling region is still too bright at the camera's fastest shutter.
+- the light is too dim, as above.
+- the sampling region is too dark to measure: one of its colors is more than 10 stops below
+  clipping. The message names that color. A lens cap, a light that is off or a shutter far
+  too fast can do that. At 1 s it needs more light.
+- it is cancelled. It stops after the photo that is being taken, even if that photo settles.
+
+The shutter then goes back to what it was, and the message says if that failed. The profile
+stays as it was.
 
 coinbench can use live view for a rough first guess, because its brightness follows the
 shutter. That saves photos but isn't required.
@@ -608,7 +626,8 @@ still work.
   out of focus on demand. Its frames show a coin on a grid with a cross in the middle,
   and when magnified, the part that was asked for. Out of focus, the whole frame is
   blurred, more for each step. The tests run everything above the driver against it,
-  with the race detector on. Its photo takes as long as its shutter.
+  with the race detector on. Its photo takes as long as its shutter, and gets brighter
+  with a slower one.
 - The correction math is plain Go, tested with known inputs. Clipped, black and zero
   measurements have to return errors, never infinity or NaN.
 - The LibRaw tests generate a small DNG with known values, because a real RAW file is too
