@@ -555,7 +555,7 @@ part is in fractions of the frame. `PUT /api/magnification` takes
 A magnification that the camera doesn't have and a missing field return 400. Above 1x, a
 place outside the frame returns 400, and with live view off it's 409. Without a camera or
 with a busy one it's 503. If the camera refuses, it's 500 with the driver's reason. A
-camera that coinbench can't magnify refuses that way too.
+camera that coinbench can't magnify answers 400 with the reason.
 
 The page works in fractions of the frame and knows no sensor size. It reads the view once
 a second with the settings. That is how it follows another page and live view

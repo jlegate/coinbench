@@ -429,8 +429,9 @@ func (d *driver) magnify(write writeFunc, zoom, x, y float64) error {
 		return err
 	}
 	if zoom != 1 && d.sensorErr != nil {
-		// Not %w: an old error, such as ErrDisconnected, would be taken for a new one.
-		return fmt.Errorf("can't magnify on this camera: %v", d.sensorErr)
+		// The reason is not %w: an old error, such as ErrDisconnected, would be
+		// taken for a new one.
+		return fmt.Errorf("%w: can't magnify on this camera: %v", camera.ErrNotOffered, d.sensorErr)
 	}
 	if zoom == 1 {
 		// Sent at 1x too: a 5x that failed can still have reached the camera.
