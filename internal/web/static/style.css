@@ -48,9 +48,30 @@ h1 {
   max-width: 100%;
 }
 
+/* On one line also in a narrow window, where the field gets narrower. */
+#new-profile {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-top: 0.5rem;
+}
+
+#new-name {
+  flex: 1;
+  min-width: 0;
+  max-width: 12rem;
+}
+
+/* The buttons go below it. */
+#delete-question-text {
+  display: block;
+  margin-bottom: 0.5rem;
+}
+
 /* These can hold a long name without spaces. */
 #differs-note,
 #question-text,
+#delete-question-text,
 #profile-note,
 #photo-note {
   overflow-wrap: anywhere;
@@ -77,7 +98,8 @@ h1 {
 #exposure-note,
 #cant-magnify,
 #magnify-note,
-#question {
+#question,
+#delete-question {
   margin: 0.5rem 0 0;
 }
 
