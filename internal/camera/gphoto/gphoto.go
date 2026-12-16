@@ -62,6 +62,17 @@ static int log_focus_line(char *line) {
 	return gp_log_add_func(GP_LOG_DEBUG, keep_focus_line, line);
 }
 
+// keep_output_line is a log function. It keeps the newest debug line with what
+// the camera reports for property d1b0, see outputReport().
+static void keep_output_line(GPLogLevel level, const char *domain, const char *str, void *line) {
+	if (strstr(str, "currentvalue of d1b0 is ") || strstr(str, "prop d1b0 value == "))
+		snprintf(line, 512, "%s", str);
+}
+
+static int log_output_line(char *line) {
+	return gp_log_add_func(GP_LOG_DEBUG, keep_output_line, line);
+}
+
 static int stop_live_view(Camera *cam) {
 	int off = 0;
 
@@ -97,6 +108,14 @@ type driver struct {
 	// live is whether live view may be on. The camera can't be asked: its
 	// viewfinder setting still reads 1 after a stop.
 	live bool
+	// reports is whether the log showed where the camera sends live view when
+	// it connected. Only then can a stop be confirmed, see stopOnce().
+	reports bool
+	// unsure is whether the camera accepted the last stop of live view but
+	// hasn't reported that it is off. stops counts the tries since live view
+	// was on, see stopLiveView().
+	unsure bool
+	stops  int
 	// What live view shows, see Magnification(). The camera can't be asked
 	// about this either.
 	zoom float64
@@ -140,16 +159,19 @@ func openOnce() (camera.Camera, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	log := logFocus()
-	defer log.stop()
+	focus := logFocus()
+	defer focus.stop()
+	output := logOutput()
+	defer output.stop()
 	if err := d.connect(); err != nil {
 		_ = d.Close()
 		return nil, d.port, err
 	}
-	if err := d.afterConnect(d.config, d.setConfig, log.text); err != nil {
+	if err := d.afterConnect(d.config, d.setConfig, focus.text); err != nil {
 		_ = d.Close()
 		return nil, d.port, err
 	}
+	_, d.reports = outputReport(output.text())
 	return d, d.port, nil
 }
 
@@ -166,26 +188,49 @@ func newDriver() (*driver, error) {
 	}, nil
 }
 
-// focusLog keeps libgphoto2's first debug line about the camera's focus info
-// that has a size in it. libgphoto2 logs it when it reads the camera's events.
-type focusLog struct {
+// keptLine is one line of libgphoto2's debug log. libgphoto2 logs what the
+// camera reports when it reads the camera's events. Several can listen at once.
+type keptLine struct {
 	id   C.int
 	line *C.char
 }
 
-func logFocus() focusLog {
+// logFocus keeps the first line about the camera's focus info that has a size
+// in it.
+func logFocus() keptLine {
 	line := (*C.char)(C.calloc(512, 1))
-	return focusLog{
+	return keptLine{
 		id:   C.log_focus_line(line),
 		line: line,
 	}
 }
 
-func (l focusLog) text() string {
+// logOutput keeps the newest line about where the camera sends live view. It
+// is not for use during live view, as each frame would cost more.
+func logOutput() keptLine {
+	line := (*C.char)(C.calloc(512, 1))
+	return keptLine{
+		id:   C.log_output_line(line),
+		line: line,
+	}
+}
+
+func (l keptLine) text() string {
 	return C.GoString(l.line)
 }
 
-func (l focusLog) stop() {
+func (l keptLine) clear() {
+	*l.line = 0
+}
+
+// off returns whether the camera's newest report, on a line of logOutput(), is
+// that live view is off.
+func (l keptLine) off() bool {
+	output, ok := outputReport(l.text())
+	return ok && output == 0
+}
+
+func (l keptLine) stop() {
 	if l.id >= C.GP_OK {
 		C.gp_log_remove_func(l.id)
 	}
@@ -261,6 +306,7 @@ func (d *driver) LiveViewFrame() ([]byte, error) {
 	if err := gpError(doing, int(C.gp_camera_capture_preview(d.cam, file, nil))); err != nil {
 		return nil, err
 	}
+	d.unsure = false // it was about a stop before this frame
 	// data belongs to file.
 	var data *C.char
 	var size C.ulong
@@ -283,15 +329,127 @@ func (d *driver) StopLiveView() error {
 	if d.cam == nil {
 		return camera.ErrClosed
 	}
-	if !d.live {
+	if !d.live && !d.unsure {
 		return nil
 	}
-	if err := gpError("stop live view", int(C.stop_live_view(d.cam))); err != nil {
+	return d.stopLiveView(d.sendStop, d.config)
+}
+
+func (d *driver) sendStop() error {
+	return gpError("stop live view", int(C.stop_live_view(d.cam)))
+}
+
+// stopLimit is how long stopForGood() tries. A call that has started isn't cut
+// off.
+const stopLimit = 2 * time.Second
+
+// maxStops is how often stopLiveView() asks to be called again. A camera whose
+// live view is off already may have nothing to report.
+const maxStops = 5
+
+// stopLiveView is StopLiveView() with the camera behind stop() and read(). It
+// tries once, as coinbench is in use.
+func (d *driver) stopLiveView(stop func() error, read readFunc) error {
+	if d.live {
+		d.stops = 0
+	}
+	d.stops++
+	err := d.stopOnce(stop, read)
+	if err == nil || d.live || errors.Is(err, camera.ErrDisconnected) {
 		return err
 	}
+	if errors.Is(err, errNoAnswer) {
+		// Each further try could hold up everything else for as long again.
+		return fmt.Errorf("%w: %w", camera.ErrMaybeOn, err)
+	}
+	if d.stops >= maxStops {
+		return nil // Close() goes on
+	}
+	if errors.Is(err, camera.ErrNotConfirmed) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", camera.ErrNotConfirmed, err)
+}
+
+// stopForGood stops live view before the camera is closed, and again until the
+// camera has reported that it is off.
+func (d *driver) stopForGood(stop func() error, read readFunc) error {
+	for start := time.Now(); ; time.Sleep(busyWait) {
+		err := d.stopOnce(stop, read)
+		if err == nil || errors.Is(err, camera.ErrDisconnected) {
+			return err
+		}
+		if errors.Is(err, errNoAnswer) || time.Since(start)+busyWait > stopLimit {
+			return fmt.Errorf("live view may still be on, switch the camera off and on: %w", err)
+		}
+	}
+}
+
+// stopOnce returns nil if live view is known to be off. On a camera that
+// doesn't report it, an accepted stop has to do.
+func (d *driver) stopOnce(stop func() error, read readFunc) error {
+	if !d.reports {
+		if err := stop(); err != nil {
+			return err
+		}
+		d.stopped()
+		return nil
+	}
+	log := logOutput()
+	defer log.stop()
+
+	// Any read makes libgphoto2 fetch what the camera has to report. This one
+	// takes what is from before the stop.
+	before, _, err := read("output")
+	if errors.Is(err, camera.ErrDisconnected) || errors.Is(err, errNoAnswer) {
+		return err
+	}
+	if !d.live && log.off() {
+		d.unsure = false // the last stop's report came late
+		return nil
+	}
+	log.clear()
+	// libgphoto2's own copy of output turns Off with an accepted stop, so Off
+	// proves nothing after one. Before any, it means that live view never came
+	// on, so there is nothing to report.
+	neverOn := before == "Off" && !d.unsure
+	if err := stop(); err != nil {
+		return err
+	}
+	d.stopped()
+	if neverOn {
+		return nil
+	}
+	d.unsure = true
+	_, _, err = read("output")
+	if log.off() {
+		d.unsure = false
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return camera.ErrNotConfirmed
+}
+
+// stopped notes that the camera has accepted a stop.
+func (d *driver) stopped() {
 	d.live = false
 	d.zoom, d.part = 1, camera.WholeFrame
-	return nil
+}
+
+// outputReport returns where the camera sends live view, from a line of
+// logOutput(). 0 is nowhere, so live view is off. libgphoto2 2.5.31 and older
+// end the line with "currentvalue of d1b0 is 0", and later ones with
+// "prop d1b0 value == 0x00000000 (u32)".
+func outputReport(line string) (uint64, bool) {
+	_, value, found := strings.Cut(line, "currentvalue of d1b0 is ")
+	if !found {
+		_, value, _ = strings.Cut(line, "prop d1b0 value == 0x")
+	}
+	value, _, _ = strings.Cut(value, " ")
+	output, err := strconv.ParseUint(value, 16, 32)
+	return output, err == nil
 }
 
 // What libgphoto2 calls the settings.
@@ -324,7 +482,16 @@ func (d *driver) SetSetting(s camera.Setting, value string) error {
 	if d.cam == nil {
 		return camera.ErrClosed
 	}
-	return setSetting(d.config, d.setConfig, s, value)
+	return tryAgain(setSetting(d.config, d.setConfig, s, value))
+}
+
+// tryAgain changes the error of a change that the camera wasn't ready for to
+// what the page shows.
+func tryAgain(err error) error {
+	if errors.Is(err, camera.ErrNotReady) {
+		return fmt.Errorf("%w, try again (libgphoto2 error %d)", camera.ErrNotReady, C.GP_ERROR_CAMERA_BUSY)
+	}
+	return err
 }
 
 func setting(read readFunc, s camera.Setting) (string, []string, error) {
@@ -367,7 +534,7 @@ func setSetting(read readFunc, write writeFunc, s camera.Setting, value string) 
 	if !slices.Contains(choices, value) {
 		return fmt.Errorf("%w: %s %q", camera.ErrNotOffered, s, value)
 	}
-	return write(configNames[s], value)
+	return writeWhenReady(write, configNames[s], value)
 }
 
 // useRAW sets the image format to RAW, the only one coinbench works with.
@@ -379,7 +546,7 @@ func useRAW(read readFunc, write writeFunc) error {
 	if format == "RAW" {
 		return nil
 	}
-	if err := write("imageformat", "RAW"); err != nil {
+	if err := writeWhenReady(write, "imageformat", "RAW"); err != nil {
 		return fmt.Errorf("could not set the camera to RAW: %w", err)
 	}
 	return nil
@@ -437,11 +604,13 @@ const busyTries = 5
 
 var busyWait = 100 * time.Millisecond
 
-// writeWhenReady writes a setting, and again while the camera answers busy.
-// Right after connecting, the camera can refuse a write as busy.
+// writeWhenReady writes a setting, and again while the camera answers busy, as
+// it can right after connecting. Such a write may have worked all the same. So
+// this is only for a value that can be sent twice, and not for a step, such as
+// moving the focus a bit further.
 func writeWhenReady(write writeFunc, name, value string) error {
 	err := write(name, value)
-	for try := 1; try < busyTries && errors.Is(err, errCameraBusy); try++ {
+	for try := 1; try < busyTries && errors.Is(err, camera.ErrNotReady); try++ {
 		time.Sleep(busyWait)
 		err = write(name, value)
 	}
@@ -494,7 +663,7 @@ func (d *driver) SetMagnification(zoom, x, y float64) error {
 	if d.cam == nil {
 		return camera.ErrClosed
 	}
-	return d.magnify(d.setConfig, zoom, x, y)
+	return tryAgain(d.magnify(d.setConfig, zoom, x, y))
 }
 
 func (d *driver) Magnification() (float64, camera.Part) {
@@ -517,7 +686,7 @@ func (d *driver) magnify(write writeFunc, zoom, x, y float64) error {
 		if d.sensorErr != nil || !d.live {
 			return nil
 		}
-		if err := write("eoszoom", "1"); err != nil {
+		if err := writeWhenReady(write, "eoszoom", "1"); err != nil {
 			return err
 		}
 		d.zoom, d.part = 1, part
@@ -530,13 +699,13 @@ func (d *driver) magnify(write writeFunc, zoom, x, y float64) error {
 	// It is the top left corner, in sensor pixels.
 	left := part.X * float64(d.sensor.X)
 	top := part.Y * float64(d.sensor.Y)
-	if err := write("eoszoomposition", fmt.Sprintf("%.0f,%.0f", left, top)); err != nil {
+	if err := writeWhenReady(write, "eoszoomposition", fmt.Sprintf("%.0f,%.0f", left, top)); err != nil {
 		return err
 	}
 	if d.zoom == zoom {
 		d.part = part // the picture has moved already
 	}
-	if err := write("eoszoom", strconv.FormatFloat(zoom, 'f', -1, 64)); err != nil {
+	if err := writeWhenReady(write, "eoszoom", strconv.FormatFloat(zoom, 'f', -1, 64)); err != nil {
 		return err
 	}
 	d.zoom, d.part = zoom, part
@@ -591,7 +760,7 @@ func prepare(read readFunc, write writeFunc) (af bool, err error) {
 		return false, err
 	}
 	if target != "Internal RAM" {
-		if err := write("capturetarget", "Internal RAM"); err != nil {
+		if err := writeWhenReady(write, "capturetarget", "Internal RAM"); err != nil {
 			return false, err
 		}
 	}
@@ -738,10 +907,14 @@ func (d *driver) Close() error {
 	if d.cam == nil {
 		return nil
 	}
-	// Closing alone may leave the mirror up.
-	stopErr := d.StopLiveView()
+	var stopErr error
+	if d.live || d.unsure {
+		// Closing alone may leave the mirror up.
+		stopErr = d.stopForGood(d.sendStop, d.config)
+	}
 	rc := C.gp_camera_unref(d.cam)
 	d.cam = nil
+	d.live = false
 	d.zoom, d.part = 1, camera.WholeFrame
 	return errors.Join(stopErr, gpError("close the camera", int(rc)))
 }
@@ -772,9 +945,8 @@ func choose(found []entry) (int, error) {
 		len(names), strings.Join(names, ", "))
 }
 
-// errCameraBusy is libgphoto2's GP_ERROR_CAMERA_BUSY: the camera is still
-// doing something else, so the call may work if made again.
-var errCameraBusy = errors.New("the camera is not ready")
+// errNoAnswer is libgphoto2's GP_ERROR_TIMEOUT.
+var errNoAnswer = errors.New("the camera does not answer")
 
 // gpError turns a libgphoto2 result into an error. Only failures are negative.
 func gpError(doing string, rc int) error {
@@ -787,8 +959,10 @@ func gpError(doing string, rc int) error {
 		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, camera.ErrBusy, rc, text)
 	case C.GP_ERROR_IO_USB_FIND:
 		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, camera.ErrDisconnected, rc, text)
+	case C.GP_ERROR_TIMEOUT:
+		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, errNoAnswer, rc, text)
 	case C.GP_ERROR_CAMERA_BUSY:
-		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, errCameraBusy, rc, text)
+		return fmt.Errorf("%s: %w: libgphoto2 error %d: %s", doing, camera.ErrNotReady, rc, text)
 	}
 	return fmt.Errorf("%s: libgphoto2 error %d: %s", doing, rc, text)
 }

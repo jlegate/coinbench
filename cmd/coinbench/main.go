@@ -20,8 +20,9 @@ import (
 
 // A T3i that loses coinbench during live view can stop answering until its
 // battery is taken out. So the camera gets this long to close before a second
-// Ctrl-C can end the program.
-const closeGrace = 5 * time.Second
+// Ctrl-C can end the program. A live view frame that has started can take 3 s,
+// and making sure that live view is off a little over 2 s.
+const closeGrace = 8 * time.Second
 
 // How long Ctrl-C waits for a photo, or another long job, before the camera
 // is closed. A variable, so the tests can shorten it.
@@ -96,14 +97,19 @@ func run(args []string, open func() (camera.Camera, error)) int {
 		stop()
 		fmt.Fprintln(os.Stderr, "coinbench: the camera does not answer, press Ctrl-C again to quit without closing it")
 	})
-	sess.Close()
+	closeErr := sess.Close()
 	giveUp.Stop()
+	if closeErr != nil {
+		fmt.Fprintln(os.Stderr, "coinbench:", closeErr)
+	}
 	// A job that outlasted jobGrace is done now. A photo's save gets no limit,
 	// but after stop() a Ctrl-C ends the program.
 	stop()
 	server.Wait(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "coinbench:", err)
+	}
+	if err != nil || closeErr != nil {
 		return 1
 	}
 	return 0

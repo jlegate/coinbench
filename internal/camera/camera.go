@@ -13,9 +13,16 @@ var (
 	ErrBusy     = errors.New("camera is in use by another program")
 	// Drivers wrap ErrDisconnected when the camera is gone.
 	ErrDisconnected = errors.New("camera disconnected")
-	ErrNotManual    = errors.New("the mode dial is not on M")
-	ErrNotOffered   = errors.New("the camera does not offer that value")
-	ErrLiveViewOff  = errors.New("live view is off")
+	// Drivers wrap ErrNotReady when the camera is still doing something else, so
+	// the same call may work a moment later.
+	ErrNotReady = errors.New("the camera is not ready")
+	// StopLiveView() wraps ErrNotConfirmed when it should be called again.
+	ErrNotConfirmed = errors.New("the camera did not report that live view is off")
+	// StopLiveView() wraps ErrMaybeOn when calling it again would not help.
+	ErrMaybeOn     = errors.New("live view may still be on")
+	ErrNotManual   = errors.New("the mode dial is not on M")
+	ErrNotOffered  = errors.New("the camera does not offer that value")
+	ErrLiveViewOff = errors.New("live view is off")
 )
 
 // Setting is one of the exposure settings.
@@ -48,6 +55,9 @@ type Camera interface {
 	LiveViewFrame() ([]byte, error)
 
 	// StopLiveView turns live view off. It does nothing if it is off already.
+	// It returns ErrNotConfirmed if the camera accepted that but didn't report
+	// that it is off, but only a few times in a row. Then it is left to Close().
+	// So is a camera that accepted it and then doesn't answer, with ErrMaybeOn.
 	StopLiveView() error
 
 	// Setting returns the value of s and the values to choose from, under the
@@ -88,7 +98,8 @@ type Camera interface {
 	TakePhoto() (Photo, error)
 
 	// Close turns live view off and releases the camera. Calls after it
-	// return ErrClosed, but closing twice is safe.
+	// return ErrClosed, but closing twice is safe. An error can mean that live
+	// view may still be on, and then says so. The camera is released either way.
 	Close() error
 }
 
