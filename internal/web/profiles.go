@@ -11,10 +11,19 @@ import (
 )
 
 type profilesResponse struct {
-	Profiles []string `json:"profiles"`
+	Profiles []listedProfile `json:"profiles"`
 }
 
-// listProfiles answers with the names of the saved profiles.
+// listedProfile is a profile's name and its camera settings. One that the
+// profile doesn't have is left out.
+type listedProfile struct {
+	Name     string `json:"name"`
+	ISO      string `json:"iso,omitempty"`
+	Aperture string `json:"aperture,omitempty"`
+	Shutter  string `json:"shutter,omitempty"`
+}
+
+// listProfiles answers with the saved profiles and their camera settings.
 func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 	if s.profilesErr != nil {
 		writeError(w, http.StatusInternalServerError, s.profilesErr)
@@ -25,10 +34,19 @@ func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if names == nil {
-		names = []string{} // null otherwise
+	listed := []listedProfile{} // null without it
+	for _, name := range names {
+		// On an error p is empty, so a broken profile is listed by its name
+		// alone. A photo with it gets the reason.
+		p, _ := s.profiles.Load(name)
+		listed = append(listed, listedProfile{
+			Name:     name,
+			ISO:      p.ISO,
+			Aperture: p.Aperture,
+			Shutter:  p.Shutter,
+		})
 	}
-	writeJSON(w, http.StatusOK, profilesResponse{Profiles: names})
+	writeJSON(w, http.StatusOK, profilesResponse{Profiles: listed})
 }
 
 // loadProfile returns a profile that photos can be corrected with. On an error

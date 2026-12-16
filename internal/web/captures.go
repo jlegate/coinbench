@@ -50,7 +50,9 @@ type captureResponse struct {
 	Folder  string `json:"folder"`
 	AF      bool   `json:"af,omitempty"`
 	Profile string `json:"profile,omitempty"`
-	JPEG    string `json:"jpeg,omitempty"`
+	// Differs is the settings that the photo had and the profile has otherwise.
+	Differs []difference `json:"differs,omitempty"`
+	JPEG    string       `json:"jpeg,omitempty"`
 	// WhiteBalance is cameraBalance or noBalance, for a plain JPEG.
 	WhiteBalance string `json:"whiteBalance,omitempty"`
 	// ExposureError is in stops, over 0 if the photo is too dark. A pointer, so
@@ -63,6 +65,13 @@ type captureResponse struct {
 	JPEGError string `json:"jpegError,omitempty"`
 	// RecordError is why a corrected JPEG has no photo record.
 	RecordError string `json:"recordError,omitempty"`
+}
+
+// difference is a setting that the camera and the profile have different values for.
+type difference struct {
+	Setting camera.Setting `json:"setting"`
+	Camera  string         `json:"camera"`
+	Profile string         `json:"profile"`
 }
 
 // captureFailure is the answer to a capture that saved nothing.
@@ -159,7 +168,12 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 	}
 
 	var photo camera.Photo
+	var differs []difference
 	err := s.do(ctx, func(cam camera.Camera) error {
+		// In the same call as the photo, so that nothing changes a setting in between.
+		if p != nil {
+			differs = differences(cam, *p)
+		}
 		var err error
 		photo, err = cam.TakePhoto()
 		return err
@@ -187,12 +201,44 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 		return captureResponse{}, failed(http.StatusInternalServerError, fmt.Errorf("the photo was taken but not saved as %s: %w", name, err))
 	}
 	saved := captureResponse{
-		File:   name,
-		Folder: s.out,
-		AF:     photo.AF,
+		File:    name,
+		Folder:  s.out,
+		AF:      photo.AF,
+		Differs: differs,
 	}
 	s.addJPEG(&saved, base, photo.Data, replace, p)
 	return saved, nil
+}
+
+// differences compares the camera's settings with those that p has. It stops at
+// the first one that can't be read: the rest would nearly always fail too, and
+// each can keep the photo waiting for seconds.
+func differences(cam camera.Camera, p profile.Profile) []difference {
+	wanted := map[camera.Setting]string{
+		camera.ISO:      p.ISO,
+		camera.Shutter:  p.Shutter,
+		camera.Aperture: p.Aperture,
+	}
+	var differs []difference
+	for _, name := range settingNames {
+		want := wanted[name]
+		if want == "" {
+			continue
+		}
+		value, _, err := cam.Setting(name)
+		if err != nil {
+			return differs
+		}
+		if value == want {
+			continue
+		}
+		differs = append(differs, difference{
+			Setting: name,
+			Camera:  value,
+			Profile: want,
+		})
+	}
+	return differs
 }
 
 // addJPEG makes a JPEG from the photo in saved and saves it as base plus ".jpg".
