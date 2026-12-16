@@ -108,8 +108,10 @@ func startChrome(t *testing.T) *page {
 		"--remote-debugging-pipe",
 		"--user-data-dir="+dir,
 		"--log-level=3", // print only what ends Chrome
-		// Room for the whole picture, so a click on any part of it arrives.
-		"--window-size=1200,1000",
+		// Room for the whole picture, so a click on any part of it arrives. This
+		// wide, the picture has the 1056 pixels of the camera's frames. In a
+		// smaller one a click's rounding to a pixel is more than waitMagnified() allows.
+		"--window-size=1488,1000",
 		// Keep it from talking to Google.
 		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
 		"about:blank")

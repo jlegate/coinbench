@@ -123,3 +123,60 @@ h1 {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+/* With room for both, the controls are beside the picture and not above it. */
+@media (min-width: 70rem) {
+  body {
+    display: grid;
+    grid-template-columns: 24rem minmax(0, 1fr);
+    gap: 1rem;
+  }
+
+  h1 {
+    margin-top: 0;
+  }
+
+  /* Stays in the window when the controls are taller than it. */
+  #view {
+    position: sticky;
+    top: 1rem;
+    align-self: start;
+  }
+
+  /* A 3:2 picture fits the window's height. The box has the picture's size, as a
+     click's place is counted in the box. */
+  #frame {
+    width: min(100%, (100vh - 2rem) * 1.5);
+    max-width: none;
+  }
+
+  /* One setting to a line. A plain "display: grid" would show a hidden box. */
+  #exposure:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(4, auto);
+    justify-content: start;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  #exposure label ~ label {
+    margin-left: 0;
+  }
+
+  #exposure-note {
+    grid-column: 1 / -1;
+    margin: 0;
+  }
+
+  /* The checkbox goes below the number, as its text doesn't fit beside it. */
+  #sharpness label {
+    display: block;
+    margin: 0.5rem 0 0;
+  }
+
+  /* On a line of its own, so the profile stays next to its label. */
+  #side {
+    display: block;
+    margin: 0.5rem 0;
+  }
+}

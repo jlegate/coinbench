@@ -68,8 +68,8 @@ On the page you choose the ISO, the shutter and the aperture from the values tha
 offers. The buttons beside each one go to the next darker or brighter of those values. All
 of that needs the mode dial on M, and the page says so when it isn't.
 
-Click on the picture to magnify that spot, and click again to move there. The buttons above
-the picture go back to the whole frame, or magnify further.
+Click on the picture to magnify that spot, and click again to move there. The
+magnification buttons go back to the whole frame, or magnify further.
 
 To focus, magnify, then move the camera or turn the lens until the sharpness number under
 the buttons stops rising and is back at its best. Press `Reset best` after you change the

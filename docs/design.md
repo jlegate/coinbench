@@ -643,7 +643,12 @@ key or fast clicks send one change, and live view goes on. If the camera refuses
 the page says why and goes back to what the camera has. A value that can't be chosen, such
 as bulb, is shown until you choose another.
 
-Above the picture is a button for each magnification: the whole frame, each one that the
+In a wide window the controls are in a column on the left, and the picture beside them is as
+large as fits the window's height at 3:2. A picture of another shape can need scrolling. In a
+window narrower than 70rem, 1120 pixels at the usual text size, the picture is below the
+controls.
+
+The box "Magnification" has a button for each magnification: the whole frame, each one that the
 camera offers, and one more at twice the camera's highest. That last one is the page's
 own. It asks the camera for its highest and shows the picture at twice the size, cut to
 the same box. A click on the picture puts that spot in the middle, magnified, and a click
@@ -695,7 +700,7 @@ that is not a number, or a part outside the frame or under 3 pixels returns 400.
 that isn't open or has had no frame yet returns 404, and a frame that can't be read 500. It
 never asks the camera, so it answers at once while the camera is busy.
 
-The box "Photo", between the magnification and the picture, has the coin id, obverse or
+The box "Photo", below the magnification, has the coin id, obverse or
 reverse, the profile, and `Take photo`. Enter in the id field takes the photo too. The id,
 the side and the profile stay as they are after a photo. The profiles are a dropdown that
 starts with `None, plain JPEG`. The page reads their names once, when it opens. If it can't,
