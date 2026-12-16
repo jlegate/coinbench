@@ -79,9 +79,10 @@ To take a photo, type the coin's id in the box "Photo", choose the side and pres
 `Take photo`, or Enter in the id field. The RAW file is saved as `<id>-obverse` or
 `<id>-reverse` with the camera's own ending, such as `.cr2`, in the folder that `-out`
 names. By default that is `photos` in the folder that coinbench was started in. If the photo
-is there already, the page asks whether to replace it, with its JPEG. While a photo is
-taken, the exposure and magnification controls are greyed on every open page. While the
-shutter is slower than 1 s, a note beside the button says so, and the photo is still taken.
+is there already, the page asks whether to replace it, with its JPEG and its photo record.
+While a photo is taken, the exposure and magnification controls are greyed on every open
+page. While the shutter is slower than 1 s, a note beside the button says so, and the photo
+is still taken.
 Ctrl-C during a photo lets it finish and saves it first.
 
 Each photo also gets a JPEG beside the RAW file, with the same name. With
@@ -90,6 +91,10 @@ to and is about as bright as the camera's own JPEG. With a profile, coinbench co
 color and the brightness from the background, and the page says how far off the exposure
 was. It warns when that is a lot. When the background is too bright to correct, it warns too
 and makes no JPEG, but the RAW file is kept.
+
+Beside each corrected JPEG, coinbench saves a photo record, `<id>-<side>.json`. It holds a
+copy of the profile, so you can still see what the JPEG was made with after the profile
+changes. A plain JPEG has none.
 
 The page can't make profiles yet. Until it can, a profile is a JSON file that you write by
 hand, `~/.config/coinbench/profiles/<name>.json`, see
