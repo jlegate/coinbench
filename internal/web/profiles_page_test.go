@@ -411,3 +411,445 @@ func TestPhotoThatDiffers(t *testing.T) {
 		t.Error("the question is still there with another profile")
 	}
 }
+
+// Creating and deleting profiles on the page.
+
+// profileNote returns the note below the box.
+func (p *page) profileNote() string {
+	p.t.Helper()
+	return unquote(p.t, p.js(`document.getElementById("profile-note").textContent`))
+}
+
+func (p *page) waitProfileNote(when, want string) {
+	p.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := p.profileNote()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			p.t.Fatalf("%s the note says %q, want %q", when, got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// typeName types into the field "New profile" what it then holds.
+func (p *page) typeName(name string) {
+	p.t.Helper()
+	p.js(`document.getElementById("new-name").focus(); document.getElementById("new-name").select()`)
+	p.call("Input.insertText", map[string]any{"text": name}, nil)
+}
+
+// focusOn gives the element with this id the focus.
+func (p *page) focusOn(id string) {
+	p.t.Helper()
+	p.js(fmt.Sprintf(`document.getElementById(%q).focus()`, id))
+}
+
+// wantDeleteQuestion checks the question about deleting, "" while it is hidden.
+func (p *page) wantDeleteQuestion(when, want string) {
+	p.t.Helper()
+	got := unquote(p.t, p.js(`document.getElementById("delete-question").checkVisibility() ?
+		document.getElementById("delete-question-text").textContent : ""`))
+	if got != want {
+		p.t.Errorf("%s the question says %q, want %q", when, got, want)
+	}
+}
+
+func (p *page) wantProfile(when, want string) {
+	p.t.Helper()
+	if got := unquote(p.t, p.js("profile.value")); got != want {
+		p.t.Errorf("%s the profile is %q, want %q", when, got, want)
+	}
+}
+
+// madeNote is the note after a profile was made with a testCamera's first settings.
+func madeNote(name string) string {
+	return "Made the profile " + name + " with ISO 100, aperture 8, shutter 1/60. " +
+		"It has no sampling region and no target yet, so it can't take photos."
+}
+
+const askDeleteSide = "Delete the profile side? Its target and tint are lost."
+
+func TestCreateOnThePage(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	other := sideProfile()
+	other.Name = "macro"
+	p, ts := profilesPage(t, cam, sideProfile(), other)
+	p.chooseProfile("side")
+	p.send()
+	p.choose("iso=100", "shutter=1/60", "aperture=8")
+	p.send()
+	cam.waitValue(t, camera.Aperture, "8")
+	p.requests()
+
+	p.typeName(" new ")
+	p.pressEnter()
+	p.waitProfileNote("after Enter", madeNote("new"))
+	p.wantRequests("after Enter", `POST /api/profiles {"name":" new "}`)
+	if got, want := p.options(), "None, plain JPEG\nmacro\nnew\nside"; got != want {
+		t.Errorf("the dropdown has %q, want %q", got, want)
+	}
+	p.wantProfile("after Enter", "side")
+	p.wantFocus("after Enter", "new-name")
+	if got := p.js(`newName.value`); got != `""` {
+		t.Errorf("the field still has %s", got)
+	}
+	wantFiles(t, ts.profiles.Dir, "macro.json", "new.json", "side.json")
+
+	// Last in the list, with the button.
+	p.typeName("z")
+	p.focusOn("create")
+	p.pressEnter()
+	p.waitProfileNote("after the button", madeNote("z"))
+	p.wantFocus("after the button", "create")
+	if got, want := p.options(), "None, plain JPEG\nmacro\nnew\nside\nz"; got != want {
+		t.Errorf("the dropdown has %q, want %q", got, want)
+	}
+
+	// The new profile sets the camera, as one that was listed does.
+	p.choose("shutter=1/30")
+	p.send()
+	cam.waitValue(t, camera.Shutter, "1/30")
+	cam.set(func() { cam.changes = nil })
+	p.chooseProfile("new")
+	p.send()
+	p.waitExposure("with the new profile", "100 1/60 8", "")
+	cam.wantChanges(t, "with the new profile", "shutter=1/60")
+	p.waitProfileNote("after a choice", "")
+	cam.wantPhotos(t, 0)
+	p.wantNothingUncaught()
+
+	names := p.js(`[
+		newName.labels[0].textContent,
+		newName.autocomplete,
+		createButton.textContent,
+		deleteButton.textContent,
+	].join()`)
+	if want := `"New profile,off,Create,Delete profile"`; names != want {
+		t.Errorf("the names are %s, want %s", names, want)
+	}
+}
+
+func TestCreateWithoutALensContact(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	cam.settings[camera.Aperture] = setting{Value: "implicit auto"}
+	p, _ := profilesPage(t, cam)
+	p.typeName("bellows")
+	p.pressEnter()
+	p.waitProfileNote("without an aperture", "Made the profile bellows with ISO 100, aperture not set, shutter 1/60. "+
+		"It has no sampling region and no target yet, so it can't take photos.")
+}
+
+func TestCreateFails(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	p, ts := profilesPage(t, cam, sideProfile())
+	p.js(`{
+		window.notes = [];
+		new MutationObserver((records) => {
+			for (const { addedNodes } of records) {
+				notes.push(...Array.from(addedNodes, (node) => node.textContent));
+			}
+		}).observe(profileNote, { childList: true });
+	}`)
+	wantNotes := func(want ...string) {
+		t.Helper()
+		waitFor(t, "the notes", func() bool { return p.js("notes.length") == fmt.Sprint(len(want)) })
+		if got := unquote(t, p.js(`notes.splice(0).join("\n")`)); got != strings.Join(want, "\n") {
+			t.Errorf("the note got %q, want %q", got, want)
+		}
+	}
+	const exists = `Not made: there is already a profile "side"`
+	p.typeName("side")
+	p.pressEnter()
+	wantNotes(exists)
+	// Written again, so that it is read out again.
+	p.pressEnter()
+	wantNotes(exists)
+	if got := p.js("newName.value"); got != `"side"` {
+		t.Errorf("after the refusal the field has %s, want what was typed", got)
+	}
+
+	p.typeName("new")
+	cam.set(func() {
+		cam.settings[camera.ISO] = offers("Auto", "100 400")
+		cam.settings[camera.Shutter] = offers("auto", "1/30 1/60")
+		cam.settings[camera.Aperture] = setting{Value: "implicit auto", Choices: []string{"8", "11"}}
+	})
+	p.pressEnter()
+	wantNotes(`Not made: the iso is "Auto", which a profile can't set the camera to`)
+	cam.set(func() { cam.fail = camera.ErrNotManual })
+	p.pressEnter()
+	wantNotes("Not made: the mode dial is not on M")
+	p.js(`holdNext("POST /api/profiles", "throw")`)
+	p.pressEnter()
+	p.js("letGo()")
+	wantNotes("coinbench stopped answering. The profile may still have been made.")
+	p.js(`holdNext("POST /api/profiles", [500, { error: "no space" }])`)
+	p.pressEnter()
+	p.js("letGo()")
+	wantNotes("Not made: no space")
+
+	if got, want := p.options(), "None, plain JPEG\nside"; got != want {
+		t.Errorf("the dropdown has %q, want %q", got, want)
+	}
+	wantFiles(t, ts.profiles.Dir, "side.json")
+	p.wantNothingUncaught()
+}
+
+func TestCreateOnce(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	p, ts := profilesPage(t, cam)
+	p.typeName("new")
+	p.js(`holdNext("POST /api/profiles")`)
+	p.pressEnter()
+	p.pressEnter()
+	p.click("create")
+	p.js("letGo()")
+	p.waitProfileNote("after three presses", madeNote("new"))
+	p.wantRequests("after three presses", `POST /api/profiles {"name":"new"}`)
+
+	// Another one can be made after that.
+	p.typeName("newer")
+	p.pressEnter()
+	p.waitProfileNote("after the second profile", madeNote("newer"))
+
+	// Deleted elsewhere, so the dropdown still has it.
+	if err := ts.profiles.Delete("new"); err != nil {
+		t.Fatal(err)
+	}
+	p.typeName("new")
+	p.pressEnter()
+	p.waitProfileNote("after making it again", madeNote("new"))
+	if got, want := p.options(), "None, plain JPEG\nnew\nnewer"; got != want {
+		t.Errorf("the dropdown has %q, want %q", got, want)
+	}
+}
+
+// The profile gets what the controls show, as a photo does.
+func TestCreateRightAfterAChange(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	p, ts := profilesPage(t, cam)
+	p.nudge("Shutter darker")
+	p.typeName("new")
+	p.pressEnter()
+	p.waitProfileNote("after a nudge", strings.Replace(madeNote("new"), "1/60", "1/90", 1))
+	p.wantRequests("after a nudge", "PUT /api/settings", `POST /api/profiles {"name":"new"}`)
+
+	cam.set(func() { cam.refuse = errors.New("the camera said no") })
+	p.nudge("Shutter darker")
+	p.typeName("other")
+	p.pressEnter()
+	p.waitProfileNote("after a refused nudge", "Not made: the exposure could not be changed")
+	p.wantRequests("after a refused nudge", "PUT /api/settings")
+	wantFiles(t, ts.profiles.Dir, "new.json")
+}
+
+func TestProfilesDuringAPhoto(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	p, ts := profilesPage(t, cam, testProfile())
+	letGo := hold(t, cam)
+	p.typeID("1")
+	p.chooseProfile("macro")
+	p.click("take-photo")
+	cam.waitPhotos(t, 1)
+	p.requests()
+	p.typeName("new")
+	p.pressEnter()
+	p.click("create")
+	if got := p.js("createButton.disabled"); got != "true" {
+		t.Errorf("during the photo the button's disabled is %s, want true", got)
+	}
+	p.wantRequests("during the photo")
+
+	// Deleting asks the camera for nothing.
+	p.click("delete-profile")
+	p.click("delete")
+	p.waitProfileNote("during the photo", "Deleted the profile macro")
+	wantFiles(t, ts.profiles.Dir)
+	letGo()
+	p.waitPhotoNote("after the photo", ts.savedNote("1-obverse.dng"))
+	if got := p.js("createButton.disabled"); got != "false" {
+		t.Errorf("after the photo the button's disabled is %s, want false", got)
+	}
+}
+
+func TestDeleteOnThePage(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	other := sideProfile()
+	other.Name = "macro"
+	p, ts := profilesPage(t, cam, sideProfile(), other)
+	wantDisabled := func(when, want string) {
+		t.Helper()
+		if got := p.js("deleteButton.disabled"); got != want {
+			t.Errorf("%s the button's disabled is %s, want %s", when, got, want)
+		}
+	}
+	wantDisabled("without a profile", "true")
+	p.typeID("1")
+	p.chooseProfile("side")
+	wantDisabled("with a profile", "false")
+	p.click("take-photo")
+	p.waitPhotoNote("after the photo", ts.savedNote("1-obverse.dng"))
+	p.send()
+
+	p.focusOn("delete-profile")
+	p.pressEnter()
+	p.wantDeleteQuestion("after the button", askDeleteSide)
+	p.wantFocus("after the button", "keep-profile")
+	described := p.js(`["delete", "keep-profile"].map((id) => document.getElementById(id).ariaDescribedByElements.map((e) => e.textContent).join()).join("|")`)
+	if want := `"` + askDeleteSide + "|" + askDeleteSide + `"`; described != want {
+		t.Errorf("the buttons are described by %s, want %s", described, want)
+	}
+	p.pressEnter()
+	p.wantDeleteQuestion("after Keep it", "")
+	p.wantFocus("after Keep it", "delete-profile")
+
+	// Another choice closes the question.
+	p.pressEnter()
+	p.chooseProfile("macro")
+	p.wantDeleteQuestion("after another choice", "")
+	p.chooseProfile("side")
+	p.wantDeleteQuestion("after choosing it again", "")
+	p.send()
+	p.waitExposure("after choosing it again", "400 1/30 11", "")
+	wantFiles(t, ts.profiles.Dir, "macro.json", "side.json")
+
+	p.nudge("Shutter darker")
+	p.wantFlag("after a nudge", "Shutter is 1/45, but side uses 1/30. [button]")
+	p.click("take-photo")
+	p.waitQuestion()
+	p.requests()
+	p.focusOn("delete-profile")
+	p.pressEnter()
+	p.focusOn("delete")
+	p.pressEnter()
+	p.waitProfileNote("after Delete it", "Deleted the profile side")
+	p.wantRequests("after Delete it", "DELETE /api/profiles/side")
+	p.wantProfile("after Delete it", "")
+	p.wantFlag("after Delete it", "")
+	p.wantDeleteQuestion("after Delete it", "")
+	p.wantFocus("after Delete it", "profile")
+	wantDisabled("after Delete it", "true")
+	if got := p.js(`question.checkVisibility()`); got != "false" {
+		t.Error("the question about the photo is still there")
+	}
+	if got, want := p.options(), "None, plain JPEG\nmacro"; got != want {
+		t.Errorf("the dropdown has %q, want %q", got, want)
+	}
+	wantFiles(t, ts.profiles.Dir, "macro.json")
+
+	// Its name is free again.
+	p.typeName("side")
+	p.pressEnter()
+	waitFor(t, "the new profile", func() bool { return p.options() == "None, plain JPEG\nmacro\nside" })
+	p.wantNothingUncaught()
+}
+
+func TestDeleteFails(t *testing.T) {
+	t.Parallel()
+	p, ts := profilesPage(t, newPhotoCamera(), sideProfile())
+	p.chooseProfile("side")
+	p.send()
+	p.nudge("Shutter darker")
+	for _, tt := range []struct{ fake, want string }{
+		{`[500, { error: "not permitted" }]`, "Not deleted: not permitted"},
+		{`"throw"`, "coinbench stopped answering. The profile may still have been deleted."},
+	} {
+		p.click("delete-profile")
+		p.js(fmt.Sprintf(`holdNext("DELETE /api/profiles/side", %s)`, tt.fake))
+		p.click("delete")
+		p.waitProfileNote("before the answer", "")
+		p.js("letGo()")
+		p.waitProfileNote("after the answer", tt.want)
+		p.wantProfile("after the answer", "side")
+		p.wantFlag("after the answer", "Shutter is 1/45, but side uses 1/30. [button]")
+		if got, want := p.options(), "None, plain JPEG\nside"; got != want {
+			t.Errorf("the dropdown has %q, want %q", got, want)
+		}
+	}
+	wantFiles(t, ts.profiles.Dir, "side.json")
+
+	// Deleted elsewhere, it goes here too.
+	if err := ts.profiles.Delete("side"); err != nil {
+		t.Fatal(err)
+	}
+	p.click("delete")
+	p.waitProfileNote("without its file", "Deleted the profile side")
+	p.wantProfile("without its file", "")
+	p.wantNothingUncaught()
+}
+
+func TestDeleteNamesWithSigns(t *testing.T) {
+	t.Parallel()
+	var saved []profile.Profile
+	for _, name := range []string{"a", "a#b", "a?b", "50", "50%", "50%25"} {
+		p := sideProfile()
+		p.Name = name
+		saved = append(saved, p)
+	}
+	p, ts := profilesPage(t, newPhotoCamera(), saved...)
+	for _, name := range []string{"a#b", "a?b", "50%"} {
+		p.chooseProfile(name)
+		p.click("delete-profile")
+		p.click("delete")
+		p.waitProfileNote("after Delete it", "Deleted the profile "+name)
+	}
+	wantFiles(t, ts.profiles.Dir, "50%25.json", "50.json", "a.json")
+}
+
+// A held Enter presses one button of the box, and none that the focus goes to.
+func TestHeldEnterInTheProfileBox(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	p, ts := profilesPage(t, cam, sideProfile())
+	p.typeID("1")
+	p.chooseProfile("side")
+	p.send()
+	cam.waitValue(t, camera.Aperture, "11")
+
+	p.focusOn("delete-profile")
+	p.holdEnter()
+	p.wantDeleteQuestion("after a held Enter on Delete profile", askDeleteSide)
+	p.wantFocus("after a held Enter on Delete profile", "keep-profile")
+	p.holdEnter()
+	p.wantDeleteQuestion("after a held Enter on Keep it", "")
+	p.wantFocus("after a held Enter on Keep it", "delete-profile")
+
+	p.requests()
+	p.focusOn("delete-profile")
+	p.pressEnter()
+	p.focusOn("delete")
+	p.holdEnter()
+	p.waitProfileNote("after a held Enter on Delete it", "Deleted the profile side")
+	p.wantRequests("after a held Enter on Delete it", "DELETE /api/profiles/side")
+	p.wantFocus("after a held Enter on Delete it", "profile")
+
+	// The key repeats after the answer too, when the field is empty again.
+	const made = "Made the profile %s with ISO 400, aperture 11, shutter 1/30. " +
+		"It has no sampling region and no target yet, so it can't take photos."
+	for _, tt := range []struct{ focus, name string }{
+		{"new-name", "x"},
+		{"create", "y"},
+	} {
+		p.typeName(tt.name)
+		p.focusOn(tt.focus)
+		p.enterKey("keyDown", false)
+		p.waitProfileNote("after the first press", fmt.Sprintf(made, tt.name))
+		p.enterKey("keyDown", true)
+		p.enterKey("keyUp", false)
+		p.wantRequests("after a held Enter in "+tt.focus, fmt.Sprintf(`POST /api/profiles {"name":%q}`, tt.name))
+		p.waitProfileNote("after a held Enter in "+tt.focus, fmt.Sprintf(made, tt.name))
+	}
+	wantFiles(t, ts.profiles.Dir, "x.json", "y.json")
+	cam.wantPhotos(t, 0)
+}

@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -75,9 +76,239 @@ func TestProfilesList(t *testing.T) {
 	ts.wantProfiles(t, `{"profiles":[{"name":"broken"},`+
 		`{"name":"macro","iso":"400","shutter":"1/30"},`+
 		`{"name":"side","iso":"400","aperture":"11","shutter":"1/30"}]}`)
+}
 
-	if resp, _ := ts.do(t, "POST", "/api/profiles", nil); resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Errorf("POST: got %d, want 405", resp.StatusCode)
+// wantReply sends a request and checks the status and the whole body.
+func (ts *testServer) wantReply(t *testing.T, method, path, body string, wantCode int, want string) {
+	t.Helper()
+	resp, got := ts.send(t, method, path, body, nil)
+	if resp.StatusCode != wantCode || strings.TrimSpace(got) != want {
+		t.Errorf("%s %s %s: got %d %s, want %d %s", method, path, body, resp.StatusCode, got, wantCode, want)
+	}
+}
+
+func TestCreateProfile(t *testing.T) {
+	cam := newTestCamera()
+	ts := startConnected(t, cam)
+	ts.wantReply(t, "POST", "/api/profiles", `{"name":" 20mm tube, infinity "}`, http.StatusCreated,
+		`{"name":"20mm tube, infinity","iso":"100","aperture":"8","shutter":"1/60"}`)
+	cam.wantCalls(t, 3, "")
+	p, err := ts.profiles.Load("20mm tube, infinity")
+	want := profile.Profile{
+		Name:      "20mm tube, infinity",
+		Tolerance: profile.MinTolerance,
+		ISO:       "100",
+		Aperture:  "8",
+		Shutter:   "1/60",
+	}
+	if err != nil || p != want {
+		t.Errorf("the file has %+v, %v, want %+v", p, err, want)
+	}
+	ts.wantProfiles(t, `{"profiles":[{"name":"20mm tube, infinity","iso":"100","aperture":"8","shutter":"1/60"}]}`)
+	a := ts.capture(t, captureWith("1", "20mm tube, infinity", false))
+	if a.code != http.StatusBadRequest || a.Error != "the profile has no target yet" {
+		t.Errorf("a photo with the new profile: got %d %s, want 400 and what it doesn't have", a.code, a.body)
+	}
+}
+
+func TestCreateProfileWithoutALensContact(t *testing.T) {
+	cam := newBulbCamera()
+	cam.settings[camera.Shutter] = offers("1/13", "0.5 1/13")
+	ts := startConnected(t, cam)
+	ts.wantReply(t, "POST", "/api/profiles", `{"name":"side"}`, http.StatusCreated, `{"name":"side","iso":"100","shutter":"1/13"}`)
+	if p, err := ts.profiles.Load("side"); err != nil || p.Aperture != "" {
+		t.Errorf("the file has the aperture %q, %v, want none", p.Aperture, err)
+	}
+}
+
+// A value that the camera couldn't be set to makes no profile.
+func TestCreateProfileUnusableValue(t *testing.T) {
+	const reason = `{"error":"the %s is \"%s\", which a profile can't set the camera to"}`
+	for _, tt := range []struct {
+		name     string
+		settings map[camera.Setting]setting
+		setting  camera.Setting
+		value    string
+	}{
+		{"bulb", newBulbCamera().settings, camera.Shutter, "bulb"},
+		// What a camera can report for a moment while its wheel is turned.
+		{"all automatic", map[camera.Setting]setting{
+			camera.ISO:      offers("Auto", "100 400"),
+			camera.Shutter:  offers("auto", "1/30 1/60"),
+			camera.Aperture: {Value: "implicit auto", Choices: []string{"8", "11"}},
+		}, camera.ISO, "Auto"},
+		{"all automatic without choices", map[camera.Setting]setting{
+			camera.ISO:      offers("Auto", ""),
+			camera.Shutter:  offers("auto", ""),
+			camera.Aperture: {Value: "implicit auto"},
+		}, camera.ISO, "Auto"},
+		{"an automatic shutter without choices", map[camera.Setting]setting{
+			camera.ISO:      offers("100", "100 400"),
+			camera.Shutter:  offers("auto", ""),
+			camera.Aperture: offers("8", "8 11"),
+		}, camera.Shutter, "auto"},
+		{"an automatic aperture", map[camera.Setting]setting{
+			camera.ISO:      offers("100", "100 400"),
+			camera.Shutter:  offers("1/60", "1/30 1/60"),
+			camera.Aperture: {Value: "implicit auto", Choices: []string{"8", "11"}},
+		}, camera.Aperture, "implicit auto"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cam := newTestCamera()
+			cam.settings = tt.settings
+			ts := startConnected(t, cam)
+			ts.wantReply(t, "POST", "/api/profiles", `{"name":"side"}`, http.StatusConflict, fmt.Sprintf(reason, tt.setting, tt.value))
+			wantNoFolder(t, ts.profiles.Dir)
+		})
+	}
+}
+
+// turnedCamera reports every setting as automatic in the reads from first to
+// last, as a camera can for a few seconds after a turn of its wheel.
+type turnedCamera struct {
+	*testCamera
+	first int
+	last  int
+}
+
+func (c turnedCamera) Setting(s camera.Setting) (string, []string, error) {
+	value, choices, err := c.testCamera.Setting(s)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reads < c.first || c.reads > c.last {
+		return value, choices, err
+	}
+	if s == camera.Aperture {
+		return "implicit auto", nil, nil
+	}
+	return "auto", nil, nil
+}
+
+func TestCreateProfileDuringATurnOfTheWheel(t *testing.T) {
+	for _, reads := range [][2]int{{1, 1}, {1, 2}, {1, 3}, {2, 3}, {3, 3}} {
+		ts := startConnected(t, turnedCamera{newTestCamera(), reads[0], reads[1]})
+		resp, body := ts.send(t, "POST", "/api/profiles", `{"name":"new"}`, nil)
+		if resp.StatusCode != http.StatusConflict {
+			t.Errorf("automatic in reads %v: got %d %s, want 409", reads, resp.StatusCode, body)
+		}
+		ts.wantProfiles(t, `{"profiles":[]}`)
+	}
+}
+
+func TestCreateProfileThatExists(t *testing.T) {
+	ts := startConnected(t, newTestCamera())
+	// Not as Save() would write it.
+	const old = "{ an old profile"
+	if err := os.Mkdir(ts.profiles.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ts.profiles.Dir, "side.json"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts.wantReply(t, "POST", "/api/profiles", `{"name":" side"}`, http.StatusConflict, `{"error":"there is already a profile \"side\""}`)
+	wantFile(t, filepath.Join(ts.profiles.Dir, "side.json"), old)
+	wantFiles(t, ts.profiles.Dir, "side.json")
+}
+
+func TestCreateProfileBadRequest(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"name":""}`:        "the profile name can't be empty",
+		`{"name":"  "}`:      "the profile name can't be empty",
+		`{}`:                 "the profile name can't be empty",
+		`{"name":"../x"}`:    `the profile's file name "../x.json" can't contain a slash or a backslash`,
+		`{"name":"a..b"}`:    `the profile's file name "a..b.json" can't contain two dots in a row`,
+		`{"name":"a\u0007"}`: `the profile's file name "a\a.json" can't contain control characters`,
+		`{"name":"` + strings.Repeat("x", 251) + `"}`: "the profile name is too long",
+		`{"name":1}`: "bad request: ",
+		`side`:       "bad request: ",
+	} {
+		cam := newTestCamera()
+		ts := startConnected(t, cam)
+		resp, got := ts.send(t, "POST", "/api/profiles", body, nil)
+		if a := decodeAnswer(t, resp.StatusCode, got); a.code != http.StatusBadRequest || !strings.HasPrefix(a.Error, want) {
+			t.Errorf("%s: got %d %s, want 400 %s", body, a.code, a.body, want)
+		}
+		cam.wantCalls(t, 0, "")
+		wantNoFolder(t, ts.profiles.Dir)
+	}
+}
+
+func TestCreateProfileWhenTheCameraFails(t *testing.T) {
+	for fail, want := range map[error]int{
+		camera.ErrNotManual:              http.StatusConflict,
+		errBusy:                          http.StatusServiceUnavailable,
+		errors.New("the camera said no"): http.StatusInternalServerError,
+	} {
+		cam := newTestCamera()
+		cam.fail = fail
+		ts := startConnected(t, cam)
+		ts.wantReply(t, "POST", "/api/profiles", `{"name":"side"}`, want, fmt.Sprintf(`{"error":"%v"}`, fail))
+		wantNoFolder(t, ts.profiles.Dir)
+	}
+	// The ISO can be read, and the shutter after it can't.
+	ts := startConnected(t, noShutterCamera{newPhotoCamera()})
+	ts.wantReply(t, "POST", "/api/profiles", `{"name":"side"}`, http.StatusInternalServerError, `{"error":"the camera said no"}`)
+	wantNoFolder(t, ts.profiles.Dir)
+
+	ts = startServer(t, openFails)
+	waitFor(t, "the first try to connect", func() bool {
+		_, body := ts.do(t, "GET", "/api/status", nil)
+		return strings.Contains(body, "error")
+	})
+	ts.wantReply(t, "POST", "/api/profiles", `{"name":"side"}`, http.StatusServiceUnavailable, `{"error":"camera is not connected"}`)
+	ts.wantReply(t, "POST", "/api/profiles", `{"name":""}`, http.StatusBadRequest, `{"error":"the profile name can't be empty"}`)
+	wantNoFolder(t, ts.profiles.Dir)
+}
+
+func TestCreateProfileSaveFails(t *testing.T) {
+	ts := startConnected(t, newTestCamera())
+	if err := os.WriteFile(ts.profiles.Dir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := ts.send(t, "POST", "/api/profiles", `{"name":"side"}`, nil)
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(body, "not a directory") {
+		t.Errorf("with a file as the folder: got %d %s, want 500 and the reason", resp.StatusCode, body)
+	}
+}
+
+// Deleting needs no camera.
+func TestDeleteProfile(t *testing.T) {
+	ts := startServer(t, openFails)
+	for _, name := range []string{"side", "a", "a#b", "50", "50%", "what? 2"} {
+		p := sideProfile()
+		p.Name = name
+		ts.saveProfile(t, p)
+	}
+	if err := os.WriteFile(filepath.Join(ts.profiles.Dir, "broken.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(filepath.Dir(ts.profiles.Dir), "outside.json")
+	if err := os.WriteFile(outside, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"side", "broken", "a%23b", "50%25", "what%3F%202"} {
+		ts.wantReply(t, "DELETE", "/api/profiles/"+name, "", http.StatusNoContent, "")
+	}
+	wantFiles(t, ts.profiles.Dir, "50.json", "a.json")
+
+	ts.wantReply(t, "DELETE", "/api/profiles/side", "", http.StatusNotFound, `{"error":"unknown profile \"side\""}`)
+	ts.wantReply(t, "DELETE", "/api/profiles/..%2Foutside", "", http.StatusBadRequest,
+		`{"error":"the profile's file name \"../outside.json\" can't contain a slash or a backslash"}`)
+	ts.wantReply(t, "DELETE", "/api/profiles/a..b", "", http.StatusBadRequest,
+		`{"error":"the profile's file name \"a..b.json\" can't contain two dots in a row"}`)
+	wantFile(t, outside, "")
+	wantFiles(t, ts.profiles.Dir, "50.json", "a.json")
+}
+
+func TestDeleteProfileFails(t *testing.T) {
+	ts := startServer(t, openFails)
+	// A folder with something in it can't be removed.
+	if err := os.MkdirAll(filepath.Join(ts.profiles.Dir, "side.json", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := ts.do(t, "DELETE", "/api/profiles/side", nil)
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(body, "not empty") {
+		t.Errorf("got %d %s, want 500 and the reason", resp.StatusCode, body)
 	}
 }
 
@@ -107,6 +338,12 @@ func TestWithoutAProfileFolder(t *testing.T) {
 
 	if a := send("GET", "/api/profiles", ""); a.code != http.StatusInternalServerError || a.Error != "no home" {
 		t.Errorf("the list: got %d %s, want 500 and the reason", a.code, a.body)
+	}
+	if a := send("POST", "/api/profiles", `{"name":"side"}`); a.code != http.StatusInternalServerError || a.Error != "no home" {
+		t.Errorf("a new profile: got %d %s, want 500 and the reason", a.code, a.body)
+	}
+	if a := send("DELETE", "/api/profiles/side", ""); a.code != http.StatusInternalServerError || a.Error != "no home" {
+		t.Errorf("deleting a profile: got %d %s, want 500 and the reason", a.code, a.body)
 	}
 	if a := send("POST", "/api/captures", captureWith("1", "macro", false)); a.code != http.StatusInternalServerError || a.Error != "no home" {
 		t.Errorf("with a profile: got %d %s, want 500 and the reason", a.code, a.body)
