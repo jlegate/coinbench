@@ -283,8 +283,14 @@ func TestRoutes(t *testing.T) {
 		{"DELETE", "/api/captures", http.StatusMethodNotAllowed, ""},
 		{"POST", "/api/sharpness", http.StatusMethodNotAllowed, ""},
 		{"DELETE", "/api/sharpness", http.StatusMethodNotAllowed, ""},
+		{"PUT", "/api/profiles", http.StatusMethodNotAllowed, ""},
+		{"DELETE", "/api/profiles", http.StatusMethodNotAllowed, ""},
+		{"DELETE", "/api/profiles/", http.StatusMethodNotAllowed, ""},
+		{"POST", "/api/profiles/side", http.StatusMethodNotAllowed, ""},
+		{"PUT", "/api/profiles/side", http.StatusMethodNotAllowed, ""},
 		// "GET /" takes every GET that nothing else takes.
 		{"GET", "/api/captures", http.StatusNotFound, ""},
+		{"GET", "/api/profiles/side", http.StatusNotFound, ""},
 	} {
 		resp, body := ts.do(t, tt.method, tt.path, nil)
 		if resp.StatusCode != tt.want {

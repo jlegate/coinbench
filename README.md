@@ -101,9 +101,12 @@ Beside each corrected JPEG, coinbench saves a photo record, `<id>-<side>.json`. 
 copy of the profile, so you can still see what the JPEG was made with after the profile
 changes. A plain JPEG has none.
 
-The page can't make profiles yet. Until it can, a profile is a JSON file that you write by
-hand, `~/.config/coinbench/profiles/<name>.json`, see
-[the design](docs/design.md#what-a-profile-stores). Load the page again after you add one.
+To make a profile, type its name under `New profile` and press `Create`. It starts with the
+camera's ISO, shutter and aperture. It can't take photos until it has a target and a sampling
+region, and the page can't set those yet. Until it can, you write them by hand in
+`~/.config/coinbench/profiles/<name>.json`, see
+[the design](docs/design.md#what-a-profile-stores). Load the page again after that.
+`Delete profile` deletes the chosen one, after a question.
 
 You can start coinbench before the camera is on. While there is no camera, the page says
 `No camera` and why, and coinbench keeps looking for it every few seconds. The same goes

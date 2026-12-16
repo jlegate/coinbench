@@ -23,6 +23,11 @@ const photo = document.getElementById("photo");
 const coinID = document.getElementById("coin-id");
 const profile = document.getElementById("profile");
 const profileNote = document.getElementById("profile-note");
+const deleteButton = document.getElementById("delete-profile");
+const deleteQuestion = document.getElementById("delete-question");
+const keepProfile = document.getElementById("keep-profile");
+const newName = document.getElementById("new-name");
+const createButton = document.getElementById("create");
 const takeButton = document.getElementById("take-photo");
 const slowNote = document.getElementById("slow-note");
 const differsNote = document.getElementById("differs-note");
@@ -76,6 +81,8 @@ let focused = null;
 let asked;
 // What the list said about each profile, by its name.
 const profiles = new Map();
+// Whether a new profile is on its way.
+let creating = false;
 
 async function readStatus() {
   const response = await fetch(`/api/status?stream=${stream}`);
@@ -267,6 +274,21 @@ function sendChange(select) {
   return answer;
 }
 
+// sendChanges sends the changes that wait, and waits for all that are on their
+// way. It returns why the camera doesn't have what the controls show, or "".
+async function sendChanges() {
+  for (const id of [...waiting.keys()]) {
+    waiting.delete(id);
+    sendChange(document.getElementById(id));
+  }
+  try {
+    const refused = await Promise.all(sending);
+    return refused.includes(true) ? "the exposure could not be changed" : "";
+  } catch {
+    return "coinbench stopped answering";
+  }
+}
+
 // sendSetting returns whether the camera refused the change. An answer that
 // a newer choice in the same dropdown has overtaken counts as neither.
 async function sendSetting(select) {
@@ -309,6 +331,7 @@ function showBusy() {
   levels.disabled = busy;
   takeButton.disabled = busy;
   setButton.disabled = busy;
+  createButton.disabled = busy;
   // Another page's photo leaves the question, which waits for it.
   for (const button of question.querySelectorAll("button")) {
     button.disabled = busy;
@@ -391,17 +414,9 @@ async function takePhoto(request) {
 // capture returns the note's lines for what became of the photo, whether the capture
 // was sent, and the server's answer if there is one.
 async function capture(request) {
-  for (const id of [...waiting.keys()]) {
-    waiting.delete(id);
-    sendChange(document.getElementById(id));
-  }
-  try {
-    const refused = await Promise.all(sending);
-    if (refused.includes(true)) {
-      return { lines: ["Not taken: the exposure could not be changed"] };
-    }
-  } catch {
-    return { lines: ["Not taken: coinbench stopped answering"] };
+  const problem = await sendChanges();
+  if (problem) {
+    return { lines: [`Not taken: ${problem}`] };
   }
   try {
     const response = await fetch("/api/captures", {
@@ -478,6 +493,66 @@ async function readProfiles() {
   } catch {
     problem("the list of profiles could not be read");
   }
+}
+
+// createProfile makes a profile with the camera's settings, and returns what the
+// note says about it. The profile that is chosen stays chosen.
+async function createProfile(name) {
+  const problem = await sendChanges();
+  if (problem) {
+    return `Not made: ${problem}`;
+  }
+  try {
+    const response = await fetch("/api/profiles", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    const made = await response.json();
+    if (!response.ok) {
+      return `Not made: ${made.error}`;
+    }
+    // It is there already if its file was deleted elsewhere.
+    if (!profiles.has(made.name)) {
+      const next = Array.from(profile.options).find((option) => option.value > made.name);
+      profile.add(new Option(made.name, made.name), next);
+    }
+    profiles.set(made.name, made);
+    newName.value = "";
+    const aperture = made.aperture ? `aperture ${made.aperture}` : "aperture not set";
+    return `Made the profile ${made.name} with ISO ${made.iso}, ${aperture}, shutter ${made.shutter}. ` +
+      "It has no sampling region and no target yet, so it can't take photos.";
+  } catch {
+    return "coinbench stopped answering. The profile may still have been made.";
+  }
+}
+
+// deleteProfile deletes the chosen profile, and returns what the note says about it.
+async function deleteProfile() {
+  const name = profile.value;
+  try {
+    const response = await fetch(`/api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" });
+    // With 404 it was deleted elsewhere.
+    if (!response.ok && response.status !== 404) {
+      const { error } = await response.json();
+      return `Not deleted: ${error}`;
+    }
+  } catch {
+    return "coinbench stopped answering. The profile may still have been deleted.";
+  }
+  profiles.delete(name);
+  // Without its option the dropdown goes back to "None".
+  Array.from(profile.options).find((option) => option.value === name)?.remove();
+  profileChanged();
+  showDiffers();
+  profile.focus();
+  return `Deleted the profile ${name}`;
+}
+
+// profileChanged closes the questions, which are about the profile that was chosen.
+function profileChanged() {
+  question.hidden = true;
+  deleteQuestion.hidden = true;
+  deleteButton.disabled = profile.value === "";
 }
 
 function clamp(value, low, high) {
@@ -681,18 +756,52 @@ photoForm.addEventListener("input", () => {
 });
 
 profile.addEventListener("change", () => {
-  question.hidden = true;
+  profileNote.textContent = "";
+  profileChanged();
   setProfile();
   showDiffers();
 });
 
 setButton.addEventListener("click", setProfile);
 
-// A held Enter on another button can move the focus here. It takes no photo.
-takeButton.addEventListener("keydown", (event) => {
-  if (event.repeat && event.key === "Enter") {
-    event.preventDefault();
+// A held Enter on another button can move the focus to one of these. It takes no
+// photo, and makes and deletes no profile.
+for (const element of [takeButton, profileBox]) {
+  element.addEventListener("keydown", (event) => {
+    if (event.repeat && event.key === "Enter") {
+      event.preventDefault();
+    }
+  });
+}
+
+// Enter in the name field submits the form too.
+document.getElementById("new-profile").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (creating) {
+    return;
   }
+  creating = true;
+  // Emptied first, so a screen reader reads the same answer out again.
+  profileNote.textContent = "";
+  profileNote.textContent = await createProfile(newName.value);
+  creating = false;
+});
+
+deleteButton.addEventListener("click", () => {
+  document.getElementById("delete-question-text").textContent =
+    `Delete the profile ${profile.value}? Its target and tint are lost.`;
+  deleteQuestion.hidden = false;
+  keepProfile.focus();
+});
+
+document.getElementById("delete").addEventListener("click", async () => {
+  profileNote.textContent = "";
+  profileNote.textContent = await deleteProfile();
+});
+
+keepProfile.addEventListener("click", () => {
+  deleteQuestion.hidden = true;
+  deleteButton.focus();
 });
 
 document.getElementById("replace").addEventListener("click", () => {

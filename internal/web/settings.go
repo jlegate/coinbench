@@ -119,6 +119,7 @@ func errorCode(err error) int {
 	case errors.Is(err, camera.ErrNotOffered):
 		return http.StatusBadRequest
 	case errors.Is(err, camera.ErrNotManual),
+		errors.Is(err, errUnusable),
 		errors.Is(err, camera.ErrLiveViewOff):
 		return http.StatusConflict
 	case errors.Is(err, errBusy),

@@ -51,6 +51,17 @@
       <select id="profile" autocomplete="off" aria-describedby="profile-note">
         <option value="">None, plain JPEG</option>
       </select>
+      <button id="delete-profile" type="button" disabled>Delete profile</button>
+      <p id="delete-question" hidden>
+        <span id="delete-question-text"></span>
+        <button id="delete" type="button" aria-describedby="delete-question-text">Delete it</button>
+        <button id="keep-profile" type="button" aria-describedby="delete-question-text">Keep it</button>
+      </p>
+      <form id="new-profile">
+        <label for="new-name">New profile</label>
+        <input id="new-name" autocomplete="off">
+        <button id="create">Create</button>
+      </form>
     </fieldset>
     <!-- Outside the box, as the box hides when coinbench or the camera goes away. A
          screen reader doesn't read out what is written while it is hidden. -->

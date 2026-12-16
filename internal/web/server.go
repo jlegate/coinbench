@@ -114,6 +114,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("PUT /api/magnification", s.magnify)
 	mux.HandleFunc("POST /api/captures", s.capture)
 	mux.HandleFunc("GET /api/profiles", s.listProfiles)
+	mux.HandleFunc("POST /api/profiles", s.createProfile)
+	mux.HandleFunc("DELETE /api/profiles/{name}", s.deleteProfile)
 	mux.HandleFunc("GET /live.mjpg", s.live)
 	mux.HandleFunc("GET /api/sharpness", s.sharpness)
 	return mux

@@ -175,17 +175,22 @@ func (p *page) typeID(id string) {
 // pressEnter presses Enter on what has the focus.
 func (p *page) pressEnter() {
 	p.t.Helper()
-	for _, kind := range []string{"keyDown", "keyUp"} {
-		p.input("Input.dispatchKeyEvent", fmt.Sprintf(`{"type": %q, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"}`, kind))
-	}
+	p.enterKey("keyDown", false)
+	p.enterKey("keyUp", false)
 }
 
 // holdEnter presses Enter long enough for the key to repeat.
 func (p *page) holdEnter() {
 	p.t.Helper()
-	for _, event := range []string{`"type": "keyDown"`, `"type": "keyDown", "autoRepeat": true`, `"type": "keyUp"`} {
-		p.input("Input.dispatchKeyEvent", fmt.Sprintf(`{%s, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"}`, event))
-	}
+	p.enterKey("keyDown", false)
+	p.enterKey("keyDown", true)
+	p.enterKey("keyUp", false)
+}
+
+// enterKey sends one event of the Enter key.
+func (p *page) enterKey(kind string, repeats bool) {
+	p.t.Helper()
+	p.input("Input.dispatchKeyEvent", fmt.Sprintf(`{"type": %q, "autoRepeat": %t, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"}`, kind, repeats))
 }
 
 // click clicks the element with this id the way a screen reader does.

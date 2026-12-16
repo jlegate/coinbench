@@ -76,6 +76,7 @@ func TestLongProfileNameFits(t *testing.T) {
 	waitFor(t, "the photo", func() bool { return strings.HasPrefix(p.photoNote(), "Saved") })
 	p.click("take-photo")
 	p.waitQuestion()
+	p.click("delete-profile")
 	p.js(`
 		profileNote.textContent = profile.value;
 		showPhotoNote("Taken with shutter 1/45, but " + profile.value + " uses 1/30.");`)
@@ -86,7 +87,8 @@ func TestLongProfileNameFits(t *testing.T) {
 		p.resize(size.width, size.height)
 		wide := p.js(`(() => {
 			const { right } = document.getElementById("controls").getBoundingClientRect();
-			return ["profiles", "profile", "profile-note", "photo", "differs-note", "set-profile", "question-text", "photo-note"].filter((id) => {
+			return ["profiles", "profile", "delete-profile", "delete-question", "delete-question-text", "delete", "keep-profile",
+				"new-profile", "new-name", "create", "profile-note", "photo", "differs-note", "set-profile", "question-text", "photo-note"].filter((id) => {
 				const element = document.getElementById(id);
 				return !element.checkVisibility() || element.getBoundingClientRect().right > right || element.scrollWidth > element.clientWidth && element.clientWidth > 0;
 			}).join();
@@ -125,6 +127,62 @@ func TestNotesBelowTakePhoto(t *testing.T) {
 		p.nudge("Shutter brighter")
 		if got := p.box("photo").Height; got != empty {
 			t.Errorf("at %v the box is %v high without the notes, want %v as before", size, got, empty)
+		}
+	}
+}
+
+// Each row of the box "Profile" starts at its left edge, and nothing is beside
+// the question. Without the question and the note there is no gap for them.
+func TestProfileBoxRows(t *testing.T) {
+	t.Parallel()
+	p, _ := profilesPage(t, newPhotoCamera(), sideProfile())
+	p.chooseProfile("side")
+	for _, size := range []struct{ width, height int }{
+		{1826, 965},
+		{773, 1000},
+		{360, 800},
+	} {
+		p.resize(size.width, size.height)
+		before := p.box("profiles").Height
+		below := p.box("photo").Y
+		p.click("delete-profile")
+		left := p.box("new-profile").X
+		above := p.box("delete-profile")
+		for _, row := range [][]string{
+			{"delete-question-text"},
+			{"delete", "keep-profile"},
+			{"new-name", "create"},
+		} {
+			for _, id := range row {
+				if box := p.box(id); box.Y < above.Y+above.Height {
+					t.Errorf("at %v %s starts at %v, want it below %v", size, id, box.Y, above.Y+above.Height)
+				}
+			}
+			first, last := p.box(row[0]), p.box(row[len(row)-1])
+			if middle := last.Y + last.Height/2; middle < first.Y || middle > first.Y+first.Height {
+				t.Errorf("at %v %s is not on the line of %s", size, row[len(row)-1], row[0])
+			}
+			above = first
+		}
+		for _, id := range []string{"delete-question-text", "delete"} {
+			if box := p.box(id); box.X != left {
+				t.Errorf("at %v %s starts at %v from the left, want %v", size, id, box.X, left)
+			}
+		}
+		p.js(`profileNote.textContent = "A note."`)
+		if note := p.box("profile-note"); p.box("photo").Y < note.Y+note.Height || note.Height == 0 {
+			t.Errorf("at %v the note is at %+v, not between the boxes", size, note)
+		}
+		p.js(`profileNote.textContent = ""`)
+		p.click("keep-profile")
+		if got := p.box("profiles").Height; got != before {
+			t.Errorf("at %v the box is %v high without the question, want %v as before", size, got, before)
+		}
+		if got := p.box("photo").Y; got != below {
+			t.Errorf("at %v the next box starts at %v without the note, want %v as before", size, got, below)
+		}
+		if profiles := p.box("profiles"); below-profiles.Y-profiles.Height > 16 {
+			t.Errorf("at %v there is a gap of %v below the box", size, below-profiles.Y-profiles.Height)
 		}
 	}
 }
