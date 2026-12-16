@@ -3,8 +3,8 @@
 Consistent, color-accurate coin photos from a copy stand and a DSLR.
 
 > **Status:** early. So far it shows the camera's live view in a browser, magnifies
-> it, shows how sharp it is, sets the exposure and takes RAW photos, see
-> [Running it](#running-it). Everything else on this page is still planned.
+> it, shows how sharp it is, sets the exposure and takes RAW photos with a JPEG of each,
+> see [Running it](#running-it). Everything else on this page is still planned.
 
 Photographing one coin well is hard. Photographing hundreds so that they all
 match is harder: the light drifts, white balance wanders, and every shiny or
@@ -78,11 +78,22 @@ coin. Tick `Read sharpness aloud` to have a screen reader read the number every 
 To take a photo, type the coin's id in the box "Photo", choose the side and press
 `Take photo`, or Enter in the id field. The RAW file is saved as `<id>-obverse` or
 `<id>-reverse` with the camera's own ending, such as `.cr2`, in the folder that `-out`
-names. By default that is `photos` in the folder that coinbench was started in. If the
-photo is there already, the page asks whether to replace it. While a photo is taken, the
-exposure and magnification controls are greyed on every open page. While the shutter is
-slower than 1 s, a note beside the button says so, and the photo is still taken. Ctrl-C
-during a photo lets it finish and saves it first.
+names. By default that is `photos` in the folder that coinbench was started in. If the photo
+is there already, the page asks whether to replace it, with its JPEG. While a photo is
+taken, the exposure and magnification controls are greyed on every open page. While the
+shutter is slower than 1 s, a note beside the button says so, and the photo is still taken.
+Ctrl-C during a photo lets it finish and saves it first.
+
+Each photo also gets a JPEG beside the RAW file, with the same name. With
+`None, plain JPEG` chosen under `Profile`, it has the white balance that the camera is set
+to and is about as bright as the camera's own JPEG. With a profile, coinbench corrects the
+color and the brightness from the background, and the page says how far off the exposure
+was. It warns when that is a lot. When the background is too bright to correct, it warns too
+and makes no JPEG, but the RAW file is kept.
+
+The page can't make profiles yet. Until it can, a profile is a JSON file that you write by
+hand, `~/.config/coinbench/profiles/<name>.json`, see
+[the design](docs/design.md#what-a-profile-stores). Load the page again after you add one.
 
 You can start coinbench before the camera is on. While there is no camera, the page says
 `No camera` and why, and coinbench keeps looking for it every few seconds. The same goes

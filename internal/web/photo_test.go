@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,12 +126,14 @@ func (p *page) wantDisabled(when, want string) {
 	}
 }
 
-// photoNote returns the note under the box, or "hidden: " and its text.
+// photoNote returns the lines of the note under the box, after "hidden: " when
+// it is.
 func (p *page) photoNote() string {
 	p.t.Helper()
 	return unquote(p.t, p.js(`(() => {
 		const note = document.getElementById("photo-note");
-		return note.checkVisibility() ? note.textContent : "hidden: " + note.textContent;
+		const lines = Array.from(note.childNodes, (line) => line.textContent).join("\n");
+		return note.checkVisibility() ? lines : "hidden: " + lines;
 	})()`))
 }
 
@@ -229,8 +232,16 @@ func photoPage(t *testing.T) (*page, *testServer, *photoCamera) {
 	return openWatching(t, ts), ts, cam
 }
 
+// savedNote is the note after a photo that is no RAW file, as a photoCamera's
+// is without data.
 func (ts *testServer) savedNote(file string) string {
-	return fmt.Sprintf("Saved %s in %s", file, ts.dir)
+	return fmt.Sprintf("Saved %s in %s\nNo JPEG: %s", file, ts.dir, notRAW)
+}
+
+// savedBoth is the note's first line after a photo with a JPEG. name has no
+// ending.
+func (ts *testServer) savedBoth(name string) string {
+	return fmt.Sprintf("Saved %[1]s.dng and %[1]s.jpg in %[2]s", name, ts.dir)
 }
 
 func TestTakePhoto(t *testing.T) {
@@ -339,11 +350,12 @@ func TestReplaceQuestion(t *testing.T) {
 		return p.js(`document.getElementById("question").checkVisibility()`) == "true"
 	})
 	p.wantPhotoNote("with the question", "")
-	if got := p.js(`document.getElementById("question-text").textContent`); got != `"123-obverse.dng is already there."` {
-		t.Errorf("the question says %s", got)
+	const questionText = "123-obverse.dng is already there. Replace it with a new photo and a plain JPEG?"
+	if got := p.js(`document.getElementById("question-text").textContent`); got != `"`+questionText+`"` {
+		t.Errorf("the question says %s, want %s", got, questionText)
 	}
 	described := p.js(`["replace", "keep"].map((id) => (document.getElementById(id).ariaDescribedByElements ?? []).map((e) => e.textContent).join()).join("|")`)
-	if want := `"123-obverse.dng is already there.|123-obverse.dng is already there."`; described != want {
+	if want := `"` + questionText + "|" + questionText + `"`; described != want {
 		t.Errorf("the buttons are described by %s, want %s", described, want)
 	}
 	p.wantFocus("with the question", "keep")
@@ -451,12 +463,12 @@ func TestAFWarning(t *testing.T) {
 	fake.SetAF(true)
 	p.typeID("1")
 	p.click("take-photo")
-	p.waitPhotoNote("on AF", ts.savedNote("1-obverse.dng")+". The lens is on AF, so the camera may have refocused. Set it to MF.")
+	p.waitPhotoNote("on AF", ts.savedBoth("1-obverse")+"\nWarning: the lens is on AF, so the camera may have refocused. Set it to MF.")
 
 	fake.SetAF(false)
 	p.typeID("2")
 	p.click("take-photo")
-	p.waitPhotoNote("on MF", ts.savedNote("2-obverse.dng"))
+	p.waitPhotoNote("on MF", ts.savedBoth("2-obverse"))
 }
 
 func TestControlsDuringAPhoto(t *testing.T) {
@@ -906,7 +918,7 @@ func TestPageOpenedDuringAPhoto(t *testing.T) {
 	if got := p.js(`document.getElementById("take-photo").disabled`); got != "true" {
 		t.Errorf("during the photo the button's disabled is %s, want true", got)
 	}
-	p.wantRequests("during the photo", "GET /api/status")
+	p.wantRequests("during the photo", "GET /api/profiles", "GET /api/status")
 
 	letGo()
 	wantCode(t, answer, http.StatusCreated)
@@ -1016,4 +1028,283 @@ func TestPhotoWhenTheCameraGoesAway(t *testing.T) {
 		t.Error("the box still shows without the camera")
 	}
 	p.wantPhotoNote("without the camera", "Not saved: the photo: camera disconnected")
+}
+
+// options returns the names in the dropdown "Profile", one on each line.
+func (p *page) options() string {
+	p.t.Helper()
+	return unquote(p.t, p.js(`Array.from(document.getElementById("profile").options, (option) => option.textContent).join("\n")`))
+}
+
+func (p *page) waitOptions(want string) {
+	p.t.Helper()
+	waitFor(p.t, "the profiles "+want, func() bool {
+		return p.options() == want
+	})
+}
+
+func TestProfileDropdown(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	cam.data = testPhoto(0.4, 0.4, 0.4).DNG()
+	ts := startConnected(t, cam)
+	const markup = "a <b>bold"
+	for _, name := range []string{"macro", markup} {
+		saved := testProfile()
+		saved.Name = name
+		ts.saveProfile(t, saved)
+	}
+	p := openWatching(t, ts)
+	p.waitOptions("None, plain JPEG\n" + markup + "\nmacro")
+	names := p.js(`[
+		document.getElementById("profile").labels[0].textContent,
+		document.getElementById("profile").selectedIndex,
+		document.getElementById("profile").autocomplete,
+		document.getElementById("profile-note").textContent,
+		document.getElementById("profile-note").role,
+	].join()`)
+	if want := `"Profile,0,off,,status"`; names != want {
+		t.Errorf("the dropdown has %s, want %s", names, want)
+	}
+
+	p.countRequests()
+	p.typeID("1")
+	p.click("take-photo")
+	p.waitPhotoNote("without a profile", ts.savedBoth("1-obverse"))
+	p.wantRequests("without a profile", `POST /api/captures {"id":"1","side":"obverse"}`)
+
+	p.typeID("2")
+	p.js(`document.getElementById("profile").focus()`)
+	p.press("ArrowDown", 40)
+	p.click("take-photo")
+	p.waitPhotoNote("with a profile", ts.savedBoth("2-obverse")+"\nWith the profile "+markup+" the background was on target")
+	p.wantRequests("with a profile", `POST /api/captures {"id":"2","side":"obverse","profile":"a <b>bold"}`)
+	p.wantFocus("after the photo", "profile")
+	if got := unquote(t, p.js(`document.getElementById("profile").value`)); got != markup {
+		t.Errorf("after the photo the profile is %q, want it kept", got)
+	}
+}
+
+func TestProfileListFails(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	cam.data = testPhoto(0.4, 0.4, 0.4).DNG()
+	ts := startConnected(t, cam)
+	// A file where the folder should be.
+	if err := os.WriteFile(ts.profiles.Dir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := openPageWith(t, ts, countScript)
+	p.waitShows(watching)
+	note := func() string {
+		return unquote(t, p.js(`document.getElementById("profile-note").innerText`))
+	}
+	want := fmt.Sprintf("Only plain JPEGs: open %s: not a directory. Load the page again to retry.", ts.profiles.Dir)
+	waitFor(t, "the reason", func() bool { return note() != "" })
+	if got := note(); got != want {
+		t.Errorf("the page says %q, want %q", got, want)
+	}
+	if got := p.js(`document.getElementById("profile").ariaDescribedByElements[0].id`); got != `"profile-note"` {
+		t.Errorf("the dropdown is described by %s", got)
+	}
+	// A screen reader only reads out a note that isn't hidden, as the box is
+	// while the page loads.
+	if got := p.js(`photo.hidden = true; const seen = profileNote.checkVisibility(); photo.hidden = false; seen`); got != "true" {
+		t.Error("the reason is hidden with the box")
+	}
+	p.typeID("1")
+	p.click("take-photo")
+	p.waitPhotoNote("without profiles", ts.savedBoth("1-obverse"))
+
+	const noFolder = "profiles can't be used: neither $XDG_CONFIG_HOME nor $HOME are defined"
+	for _, tt := range []struct {
+		name string
+		// What fetch() does.
+		fetch string
+		want  string
+	}{
+		{"without a config folder", fmt.Sprintf(`new Response(JSON.stringify({ error: %q }), { status: 500 })`, noFolder), noFolder},
+		{"a 500 that is not JSON", `new Response("oops", { status: 500 })`, "the list of profiles could not be read"},
+		{"a 200 without profiles", `new Response("{}")`, "the list of profiles could not be read"},
+		{"no answer", `Promise.reject(new TypeError("Failed to fetch"))`, "the list of profiles could not be read"},
+	} {
+		p.js(`(async () => {
+			const send = window.fetch;
+			profileNote.textContent = "";
+			window.fetch = async (url, options) => url === "/api/profiles" ? ` + tt.fetch + ` : send(url, options);
+			await readProfiles();
+			window.fetch = send;
+		})()`)
+		if got, want := note(), "Only plain JPEGs: "+tt.want+". Load the page again to retry."; got != want {
+			t.Errorf("%s: the page says %q, want %q", tt.name, got, want)
+		}
+	}
+	if got := p.options(); got != "None, plain JPEG" {
+		t.Errorf("the dropdown has %q, want only the first option", got)
+	}
+	if got := p.js("uncaught"); got != "0" {
+		t.Errorf("%s promises were not caught", got)
+	}
+}
+
+func TestNoteForAJPEG(t *testing.T) {
+	t.Parallel()
+	ts, cam := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
+	p := openWatching(t, ts)
+	p.waitOptions("None, plain JPEG\nmacro")
+	grey := func(level float64) []byte {
+		return testPhoto(level, level, level).DNG()
+	}
+	const (
+		background = "With the profile macro the background was "
+		large      = "Warning: that is a lot. The light or the camera may have moved."
+		clipped    = "Warning: no JPEG. The sampling region is clipped, so the photo is too bright to correct."
+		colors     = "Warning: the camera's white balance could not be read, so the colors are the sensor's."
+	)
+	for i, tt := range []struct {
+		name    string
+		data    []byte
+		profile string
+		jpeg    bool
+		want    []string // the lines after the first
+	}{
+		{"on target", grey(0.4), "macro", true, []string{background + "on target"}},
+		{"a little dark", grey(0.35), "macro", true, []string{background + "0.19 stop too dark"}},
+		{"dark", grey(0.2), "macro", true, []string{background + "1.00 stop too dark", large}},
+		{"bright", grey(0.5), "macro", true, []string{background + "0.32 stop too bright", large}},
+		{"clipped", grey(1), "macro", false, []string{clipped}},
+		{"not a RAW file", nil, "macro", false, []string{"No JPEG: " + notRAW}},
+		{"plain", grey(0.2), "", true, nil},
+		{"plain, without a white balance", noBalancePhoto(0.2, 0.2, 0.2).DNG(), "", true, []string{colors}},
+		{"plain, not a RAW file", nil, "", false, []string{"No JPEG: " + notRAW}},
+	} {
+		cam.setPhoto(func() { cam.data = tt.data })
+		id := fmt.Sprint(i)
+		p.typeID(id)
+		p.js(fmt.Sprintf(`document.getElementById("profile").value = %q`, tt.profile))
+		p.click("take-photo")
+		first := fmt.Sprintf("Saved %s-obverse.dng in %s", id, ts.dir)
+		if tt.jpeg {
+			first = ts.savedBoth(id + "-obverse")
+		}
+		p.waitPhotoNote(tt.name, strings.Join(append([]string{first}, tt.want...), "\n"))
+
+		var warnings []string
+		for _, line := range tt.want {
+			if strings.HasPrefix(line, "Warning: ") {
+				warnings = append(warnings, line)
+			}
+		}
+		bold := unquote(t, p.js(`Array.from(document.getElementById("photo-note").children).filter((line) => getComputedStyle(line).fontWeight === "700").map((line) => line.textContent).join("\n")`))
+		if want := strings.Join(warnings, "\n"); bold != want {
+			t.Errorf("%s: the bold lines are %q, want %q", tt.name, bold, want)
+		}
+		// Each line starts at the left, under the one before.
+		if got := p.js(`new Set(Array.from(document.getElementById("photo-note").children, (line) => line.offsetTop)).size`); got != fmt.Sprint(1+len(tt.want)) {
+			t.Errorf("%s: the note takes %s lines, want %d", tt.name, got, 1+len(tt.want))
+		}
+	}
+
+	for stops, want := range map[string]string{
+		"0":      "on target",
+		"0.0049": "on target",
+		"-0.004": "on target",
+		"0.0051": "0.01 stop too dark",
+		"-0.006": "0.01 stop too bright",
+		"1.004":  "1.00 stop too dark",
+		"1.005":  "1.00 stop too dark",
+		"1.006":  "1.01 stops too dark",
+		"-1.5":   "1.50 stops too bright",
+	} {
+		if got := unquote(t, p.js(`exposureLine("macro", `+stops+`)`)); got != background+want {
+			t.Errorf("%s stops off: the page says %q, want %q", stops, got, want)
+		}
+	}
+
+	// Answers that the fake camera can't bring about.
+	zero, dark := 0.0, 0.5
+	const af = "Warning: the lens is on AF, so the camera may have refocused. Set it to MF."
+	for _, tt := range []struct {
+		name   string
+		answer captureResponse
+		want   []string
+	}{
+		{"an error of exactly 0", captureResponse{
+			File:          "1.dng",
+			Folder:        "/coins",
+			Profile:       "macro",
+			JPEG:          "1.jpg",
+			ExposureError: &zero,
+		}, []string{"Saved 1.dng and 1.jpg in /coins", background + "on target"}},
+		{"corrected but not saved", captureResponse{
+			File:          "1.dng",
+			Folder:        "/coins",
+			Profile:       "macro",
+			ExposureError: &dark,
+			Large:         true,
+			JPEGError:     "there already is a 1.jpg",
+		}, []string{"Saved 1.dng in /coins", background + "0.50 stop too dark", large, "No JPEG: there already is a 1.jpg"}},
+		{"on AF with a profile", captureResponse{
+			File:          "1.dng",
+			Folder:        "/coins",
+			AF:            true,
+			Profile:       "macro",
+			JPEG:          "1.jpg",
+			ExposureError: &dark,
+			Large:         true,
+		}, []string{"Saved 1.dng and 1.jpg in /coins", af, background + "0.50 stop too dark", large}},
+	} {
+		got := unquote(t, p.js("savedLines("+mustJSON(t, tt.answer)+`).join("\n")`))
+		if want := strings.Join(tt.want, "\n"); got != want {
+			t.Errorf("%s: the page says %q, want %q", tt.name, got, want)
+		}
+	}
+
+	// Names and reasons are text, and a note isn't written twice.
+	p.js(`showPhotoNote("a <b>b", "c")`)
+	p.wantPhotoNote("with markup in it", "a <b>b\nc")
+	p.countNoteWrites()
+	p.js(`showPhotoNote("a <b>b", "c")`)
+	if got := p.js("noteWrites"); got != "0" {
+		t.Errorf("the same note was written %s times", got)
+	}
+}
+
+func TestReplaceKeepsTheProfile(t *testing.T) {
+	t.Parallel()
+	ts, _ := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
+	p := openWatching(t, ts)
+	p.waitOptions("None, plain JPEG\nmacro")
+	p.typeID("1")
+	p.js(`document.getElementById("profile").focus()`)
+	p.press("ArrowDown", 40)
+	p.click("take-photo")
+	saved := ts.savedBoth("1-obverse") + "\nWith the profile macro the background was on target"
+	p.waitPhotoNote("after the first photo", saved)
+
+	// The choice changes while the server's answer is on its way.
+	p.countRequests()
+	p.js(`holdNext("POST /api/captures")`)
+	p.click("take-photo")
+	p.press("ArrowUp", 38)
+	if got := p.js(`document.getElementById("profile").value`); got != `""` {
+		t.Fatalf("during the photo the profile is %s, want none", got)
+	}
+	p.js("letGo()")
+	p.waitQuestion()
+	if got, want := p.js(`document.getElementById("question-text").textContent`), `"1-obverse.dng is already there. Replace it with a new photo and a JPEG with the profile macro?"`; got != want {
+		t.Errorf("the question says %s, want %s", got, want)
+	}
+	p.click("replace")
+	p.waitPhotoNote("after Replace it", saved)
+	p.wantRequests("after Replace it", `POST /api/captures {"id":"1","side":"obverse","profile":"macro"}`,
+		`POST /api/captures {"id":"1","side":"obverse","profile":"macro","replace":true}`)
+
+	p.click("take-photo")
+	p.waitQuestion()
+	p.js(`document.getElementById("profile").focus()`)
+	p.press("ArrowDown", 40)
+	if got := p.js(`document.getElementById("question").checkVisibility()`); got != "false" {
+		t.Error("the question is still there with another profile")
+	}
 }

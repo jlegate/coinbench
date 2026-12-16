@@ -1,7 +1,8 @@
 # coinbench design
 
-Status: in progress. Live view, the exposure controls, the magnified view and RAW photos
-work. The rest, such as the JPEGs and calibration, is still planned.
+Status: in progress. Live view, the exposure controls, the magnified view, RAW photos and
+their JPEGs work. The rest, such as making profiles on the page and calibration, is still
+planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -119,6 +120,7 @@ Measured on a T3i with firmware 1.0.2:
 | Shutter | 30 s to 1/4000 in 1/3 stops, changed in under 50 ms during live view |
 | ISO | Full stops, 100 to 12800 |
 | Photo | About 25 MB, 1.7 to 1.9 s on MF including the transfer. 34 s at the slowest shutter, 30 s |
+| JPEG | Making one from an 18 MP RAW file of about 25 MB takes about 1.1 s on the computer it was tried on |
 | A photo during 5x | Live view stays on and goes back to 1x. coinbench sends the position and 5x again, and live view moves again after about 0.6 s |
 | Repeatability | Ten photos of one scene differ by up to 0.09 stop, standard deviation 0.03, the whole frame together |
 
@@ -443,7 +445,8 @@ gain  = (jpegLevel / target) * 2^error
 The gain brightens the RAW data to the JPEG level, and corrects the small error that
 the shutter steps leave. coinbench turns off LibRaw's automatic brightness, since it
 would treat each photo differently. The page shows `error` and warns when it's large,
-because that usually means something moved.
+because that usually means something moved. Large is more than 0.1 stop beyond the profile's
+tolerance, since photos vary a little and a calibration can end right at the tolerance.
 
 ### Very bright or dark coins
 
@@ -463,7 +466,9 @@ The background gets lighter or darker with it, but its color doesn't change. Wit
 | -3 stops | 89 |
 
 If the adjustment clips the background, coinbench can't measure that photo. A white
-background leaves room for about 1 stop brighter. Past that, coinbench:
+background leaves room for about 1 stop brighter. For now a photo with a clipped background
+gets no JPEG, only a warning, and the RAW file is kept. The plan for a photo past that 1 stop
+is that coinbench:
 
 - uses the saved color for the white balance: `red = tint.r / reference.r` and
   `blue = tint.b / reference.b`
@@ -499,8 +504,17 @@ When you press capture, coinbench:
 4. Measures the sampling region, then corrects and renders the photo.
 5. Saves the JPEG and the photo record next to the RAW file.
 
-If anything fails after step 3, coinbench keeps the RAW file. Without a profile, it stops
-after step 3.
+If anything fails after step 3, coinbench keeps the RAW file and says why there is no JPEG.
+The photo record in step 5 is still planned.
+
+Without a profile, the JPEG is plain: coinbench measures and corrects nothing. The white
+balance is the one that the camera stored in the RAW file, and every plain JPEG is made 0.7
+stop brighter, about as bright as the camera's own. That costs the detail in the brightest
+parts, which a profile or the RAW file keeps. If the file has no white balance that can be
+used, the colors are the sensor's, and the page warns.
+
+When a photo replaces another, coinbench removes the old JPEG before it makes the new one.
+So a JPEG never shows another photo than the RAW file beside it, even if the new JPEG fails.
 
 coinbench names the files `<id>-obverse` and `<id>-reverse`, ending in the camera's own,
 such as `.cr2`, and in `.jpg`. They go to the folder that `-out` names, by default `photos`
@@ -511,14 +525,14 @@ half a photo. The photo record has the same name, ending in `.json`.
 
 Spaces around the coin id are dropped. It can't be empty or contain path separators or
 `..`, and the name without its ending can be 240 bytes at most. You have to
-confirm before coinbench replaces an existing photo: the page asks, with the file's name,
-and replaces it only with `Replace it`.
+confirm before coinbench replaces an existing photo: the page asks, with the file's name
+and the profile, and replaces it only with `Replace it`.
 
 ### Making a JPEG later
 
 You can make a JPEG from any saved RAW file, with or without a camera connected. Use it
-for photos taken without a profile, or to change the brightness without taking the photo
-again.
+to correct a photo that was taken without a profile, in place of its plain JPEG, or to change
+the brightness without taking the photo again.
 
 The photo record holds a copy of the profile and the per-coin adjustment used for that
 photo:
@@ -562,7 +576,8 @@ sharper, and the best value so far. To focus, move the camera until the number p
 | `POST`, `DELETE /api/highlights` | Start or cancel a highlight check |
 | `GET /api/photos` | List saved photos |
 | `POST /api/jpegs` | Make a JPEG from a saved RAW file |
-| `GET`, `POST`, `DELETE /api/profiles` | Manage profiles |
+| `GET /api/profiles` | List the names of the profiles |
+| `POST`, `DELETE /api/profiles` | Save or delete a profile. Planned |
 | `POST`, `DELETE /api/calibration` | Start or cancel calibration |
 
 The details will settle as each part is built. Bad input returns 400. Anything that
@@ -572,18 +587,38 @@ running. A start while a calibration is running will too.
 `GET /api/status` has `"running": "capture"` while a photo is taken, and no `running`
 otherwise.
 
-`POST /api/captures` takes `{"id": "123", "side": "obverse", "replace": false}`, where
-`replace` can be left out. It answers when the RAW file is saved, with 201 and
-`{"file": "123-obverse.cr2", "folder": "/home/me/photos"}`, and `"af": true` when the lens
-was on AF. It checks everything it can before the photo. A bad id or side is 400. Another
-capture that runs is 409 at once, with `"running": "capture"` in the answer. No camera, or
-a camera that stays busy for 3 s or isn't ready, is 503. A folder that can't be made or written is 500. A
-photo that is there already is 409 with `"exists": "123-obverse.cr2"` in the answer, and
-`replace` replaces it. The mode dial off M is 409. If the photo fails it's 500 with the
-driver's reason, and if it was taken but not saved, 500 with
-`the photo was taken but not saved as` and the reason. A photo that has started is saved
-even when the browser leaves. A capture that waits for its turn while coinbench stops is
-503 and never taken.
+`GET /api/profiles` answers `{"profiles": ["20mm tube, infinity"]}`, sorted, with broken
+ones in it too. A folder that can't be read is 500 with the reason. coinbench starts also
+when it can't work out where that folder is. It then prints why, and everything that needs a
+profile is 500 with that reason.
+
+`POST /api/captures` takes
+`{"id": "123", "side": "obverse", "profile": "20mm tube, infinity", "replace": false}`, where
+`profile` and `replace` can be left out. It answers when the JPEG is saved too, or has
+failed, with 201 and
+`{"file": "123-obverse.cr2", "folder": "/home/me/photos", "jpeg": "123-obverse.jpg"}`, and
+`"af": true` when the lens was on AF. With a profile the answer also has:
+
+- `profile`, its name
+- `exposureError`, in stops, over 0 when the photo is too dark. It's left out when the
+  background could not be measured
+- `"large": true` when that error is large
+- `"clipped": true` when the sampling region is clipped
+
+Without a profile it has `whiteBalance`: `camera`, or `none` when the RAW file has none that
+can be used. If there is no JPEG, the answer is still 201, since the photo is saved, without
+`jpeg` and with the reason in `jpegError`.
+
+It checks everything it can before the photo. A bad id or side is 400, and so is a profile
+that doesn't exist, is broken, or has no target or sampling region yet. A profile's file
+that can't be read is 500. Another capture that runs is 409 at once, with
+`"running": "capture"` in the answer. No camera, or a camera that stays busy for 3 s or
+isn't ready, is 503. A folder that can't be made or written is 500. A photo that is there already is 409
+with `"exists": "123-obverse.cr2"` in the answer, and `replace` replaces it. The mode dial
+off M is 409. If the photo fails it's 500 with the driver's reason, and if it was taken but
+not saved, 500 with `the photo was taken but not saved as` and the reason. A photo that has
+started is saved even when the browser leaves. A capture that waits for its turn while
+coinbench stops is 503 and never taken.
 
 The exposure controls are a dropdown each for the ISO, the shutter and the aperture, with the
 camera's own names for the values. Two buttons beside each go to the next darker or brighter
@@ -661,22 +696,32 @@ that isn't open or has had no frame yet returns 404, and a frame that can't be r
 never asks the camera, so it answers at once while the camera is busy.
 
 The box "Photo", between the magnification and the picture, has the coin id, obverse or
-reverse, and `Take photo`. Enter in the id field takes the photo too. The id and the side
-stay as they are after a photo. Below the box a note says what became of the photo: the
-file and the folder, the server's reason, or a warning when the lens was on AF. The note
-stays when the box hides, such as when coinbench stops during a photo. If coinbench stops
-answering, the note says that the photo may still have been saved.
+reverse, the profile, and `Take photo`. Enter in the id field takes the photo too. The id,
+the side and the profile stay as they are after a photo. The profiles are a dropdown that
+starts with `None, plain JPEG`. The page reads their names once, when it opens. If it can't,
+a line below the box says why and to load the page again, and photos without a profile still
+work. Choosing a profile changes nothing on the camera.
+
+Below the box a note says what became of the photo: the files and the folder, or the
+server's reason. With a profile it also names it and says how far the background was from
+the target. It warns, each time on a line of its own, when that is large, when the sampling
+region is clipped, when the lens was on AF, and when the white balance could not be read. If
+there is no JPEG for another reason, it gives that too. The note stays when the box hides,
+such as when coinbench stops during a photo. If coinbench stops answering, the note says
+that the photo may still have been saved.
 
 While a photo is taken, on every open page, the exposure controls, the magnification
-buttons, a click on the picture and `Take photo` are disabled. A page knows of its own
-photo from its request, and of another page's from `running` in the status. Another page's
-photo shows as `A photo is being taken`, and a press during it as `Not saved: a photo is
-being taken`. A question about replacing a photo stays open, its buttons disabled until the
-other photo is done. The coin id and the side stay usable. A change of the exposure that hasn't been sent yet when
-`Take photo` is pressed is sent first, and the page waits for every change on its way. If
-the camera refuses one, no photo is taken. While the shutter's dropdown shows a value that
-the server lists in `slow`, a note beside `Take photo` says that the shutter is slow. The
-photo is taken anyway. The page has no shutter times of its own.
+buttons, a click on the picture and `Take photo` are disabled. A page knows of its own photo
+from its request, and of another page's from `running` in the status. Another page's photo
+shows as `A photo is being taken`, and a press during it as `Not saved: a photo is being
+taken`. A question about replacing a photo stays open, its buttons disabled until the other
+photo is done, and a change of the id, the side or the profile closes it. The photo lasts
+until its JPEG is saved. The coin id, the side and the profile stay usable. A change of the
+exposure that hasn't been sent yet when `Take photo` is pressed is sent first, and the page
+waits for every change on its way. If the camera refuses one, no photo is taken. While the
+shutter's dropdown shows a value that the server lists in `slow`, a note beside `Take photo`
+says that the shutter is slow. The photo is taken anyway. The page has no shutter times of
+its own.
 
 There's no login. The server only listens on 127.0.0.1, and it checks the `Host`,
 `Origin` and `Sec-Fetch-Site` headers, since any website open in the same browser could
