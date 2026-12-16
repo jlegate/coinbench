@@ -678,22 +678,32 @@ func TestRefusedMagnification(t *testing.T) {
 
 func TestPictureKeepsItsWidth(t *testing.T) {
 	t.Parallel()
-	p, fake := watchingPage(t)
-	whole := p.box("frame")
-	// 66rem, in a window that has room for more.
-	if whole.Width != 1056 {
-		t.Errorf("the box is %v wide in a window of 1200, want 1056", whole.Width)
-	}
-	if got := p.js(`document.getElementById("live").naturalWidth`); got != "1056" {
-		t.Fatalf("the frames are %s wide at 1x, want 1056", got)
-	}
-	p.clickAt(0.5, 0.5)
-	p.waitMagnified(fake, 5, 0.4, 0.4, "5x")
-	waitFor(t, "a magnified frame", func() bool {
-		return p.js(`document.getElementById("live").naturalWidth`) == "1024"
-	})
-	if frame, live := p.box("frame"), p.box("live"); frame.Width != whole.Width || live.Width != whole.Width {
-		t.Errorf("the box is %v wide and the picture %v, want %v for both as at 1x", frame.Width, live.Width, whole.Width)
+	for _, tt := range []struct {
+		name          string
+		window, width int
+	}{
+		{"below the controls", 1119, 1056}, // 66rem, with room for more
+		{"beside the controls", 1200, 768}, // what the controls leave
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, fake := watchingPage(t)
+			p.resize(tt.window, 1200)
+			want := float64(tt.width)
+			if got := p.box("frame").Width; got != want {
+				t.Errorf("the box is %v wide in a window of %d, want %v", got, tt.window, want)
+			}
+			if got := p.js(`document.getElementById("live").naturalWidth`); got != "1056" {
+				t.Fatalf("the frames are %s wide at 1x, want 1056", got)
+			}
+			p.clickAt(0.5, 0.5)
+			p.waitMagnified(fake, 5, 0.4, 0.4, "5x")
+			waitFor(t, "a magnified frame", func() bool {
+				return p.js(`document.getElementById("live").naturalWidth`) == "1024"
+			})
+			if frame, live := p.box("frame"), p.box("live"); frame.Width != want || live.Width != want {
+				t.Errorf("the box is %v wide and the picture %v, want %v for both as at 1x", frame.Width, live.Width, want)
+			}
+		})
 	}
 }
 
