@@ -16,6 +16,7 @@ import (
 	"github.com/jlegate/coinbench/internal/camera"
 	"github.com/jlegate/coinbench/internal/output"
 	"github.com/jlegate/coinbench/internal/profile"
+	"github.com/jlegate/coinbench/internal/record"
 	"github.com/jlegate/coinbench/internal/session"
 )
 
@@ -60,6 +61,8 @@ type captureResponse struct {
 	Clipped bool `json:"clipped,omitempty"`
 	// JPEGError is why there is no JPEG.
 	JPEGError string `json:"jpegError,omitempty"`
+	// RecordError is why a corrected JPEG has no photo record.
+	RecordError string `json:"recordError,omitempty"`
 }
 
 // captureFailure is the answer to a capture that saved nothing.
@@ -125,8 +128,8 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 }
 
 // takePhoto takes the job slot, takes the photo and saves it as base plus
-// the photo's extension, with a JPEG beside it. Once the photo has started, it
-// is saved even if ctx ends. p can be nil.
+// the photo's extension, with a JPEG beside it and, with p, a photo record. Once
+// the photo has started, it is saved even if ctx ends. p can be nil.
 func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *profile.Profile) (captureResponse, *captureFailure) {
 	running, ok := s.begin(captureJob)
 	if !ok {
@@ -188,28 +191,41 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 		Folder: s.out,
 		AF:     photo.AF,
 	}
-	s.addJPEG(&saved, base+".jpg", photo.Data, replace, p)
+	s.addJPEG(&saved, base, photo.Data, replace, p)
 	return saved, nil
 }
 
-// addJPEG makes a JPEG from the photo in saved, saves it as name and adds how
-// that went to saved. The photo is safe by then, so nothing here fails the
-// capture.
-func (s *Server) addJPEG(saved *captureResponse, name string, photo []byte, replace bool, p *profile.Profile) {
+// addJPEG makes a JPEG from the photo in saved and saves it as base plus ".jpg".
+// With a profile it saves a photo record too. It adds how that went to saved.
+// The photo is safe by then, so nothing here fails the capture.
+func (s *Server) addJPEG(saved *captureResponse, base string, photo []byte, replace bool, p *profile.Profile) {
 	if p != nil {
 		saved.Profile = p.Name
 	}
-	// Or the photo would be removed below.
-	if strings.EqualFold(name, saved.File) {
+	name := base + ".jpg"
+	recordName := record.FileName(base)
+	// First, so that an old JPEG or record never stays beside a new photo.
+	var notRemoved string
+	if replace {
+		// The record goes first, so that it is never there without its JPEG.
+		for _, old := range []string{recordName, name} {
+			// The new photo itself. Some folders ignore case.
+			if strings.EqualFold(old, saved.File) {
+				continue
+			}
+			err := removeFile(filepath.Join(s.out, old))
+			if err != nil && notRemoved == "" {
+				notRemoved = fmt.Sprintf("the old %s could not be removed: %v", old, err)
+			}
+		}
+	}
+	if strings.EqualFold(name, saved.File) || strings.EqualFold(recordName, saved.File) {
 		saved.JPEGError = "the photo is not a RAW file"
 		return
 	}
-	// First, so that an old JPEG never stays beside a new photo.
-	if replace {
-		if err := removeFile(filepath.Join(s.out, name)); err != nil {
-			saved.JPEGError = fmt.Sprintf("the old %s could not be removed: %v", name, err)
-			return
-		}
+	if notRemoved != "" {
+		saved.JPEGError = notRemoved
+		return
 	}
 
 	made, err := makeJPEG(photo, p)
@@ -234,6 +250,18 @@ func (s *Server) addJPEG(saved *captureResponse, name string, photo []byte, repl
 	}
 	saved.JPEG = name
 	saved.WhiteBalance = made.whiteBalance
+	if p == nil {
+		return
+	}
+
+	err = record.Save(s.out, base, record.Record{Profile: *p}, replace)
+	if errors.Is(err, fs.ErrExist) {
+		saved.RecordError = "there already is a " + recordName
+		return
+	}
+	if err != nil {
+		saved.RecordError = fmt.Sprintf("%s could not be saved: %v", recordName, err)
+	}
 }
 
 // removeFile removes the file at path if there is one. It leaves anything else,
