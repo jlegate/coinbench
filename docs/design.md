@@ -1,8 +1,8 @@
 # coinbench design
 
 Status: in progress. Live view, the exposure controls, the magnified view, RAW photos and
-their JPEGs work. The rest, such as making profiles on the page and calibration, is still
-planned.
+their JPEGs work, and the page makes and deletes profiles. The rest, such as setting a
+profile's sampling region and target on the page, and calibration, is still planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -368,7 +368,8 @@ file when a field is misspelled or a value is out of range.
 
 ### Setting up a profile
 
-1. Choose the ISO, the aperture and a starting shutter.
+1. Choose the ISO, the aperture and a starting shutter, and create the profile. It starts
+   with these three.
 2. Drag a rectangle over bare background to set the sampling region.
 3. Take a photo. Adjust the shutter and repeat until it looks right. With a profile chosen,
    the page says that the shutter differs from the profile's. The photo is taken with the
@@ -585,7 +586,8 @@ sharper, and the best value so far. To focus, move the camera until the number p
 | `GET /api/photos` | List saved photos |
 | `POST /api/jpegs` | Make a JPEG from a saved RAW file |
 | `GET /api/profiles` | List the profiles with their camera settings |
-| `POST`, `DELETE /api/profiles` | Save or delete a profile. Planned |
+| `POST /api/profiles` | Make a profile with the camera's settings |
+| `DELETE /api/profiles/{name}` | Delete a profile |
 | `POST`, `DELETE /api/calibration` | Start or cancel calibration |
 
 The details will settle as each part is built. Bad input returns 400. Anything that
@@ -601,6 +603,19 @@ sorted by name. A setting that the profile doesn't have is left out, and a broke
 only its name. A folder that can't be read is 500 with the reason. coinbench starts also
 when it can't work out where that folder is. It then prints why, and everything that needs a
 profile is 500 with that reason.
+
+`POST /api/profiles` takes `{"name": "20mm tube, infinity"}`, drops spaces around the name,
+and saves a profile with the camera's ISO, shutter and aperture and the smallest tolerance.
+The rest is not set, so photos can't be taken with it yet. It answers 201 with the name and
+the settings, as in the list. The aperture of a lens without contacts is not saved. Any other
+value that the camera doesn't offer, such as bulb or automatic ISO, is 409 with the setting
+and the value in the reason, since the camera could never be set to it. A name that exists is
+409 too, and so is the mode dial off M. A bad name is 400. Without a camera, or with one that
+is busy or not ready, it's 503. Nothing is saved then.
+
+`DELETE /api/profiles/{name}` answers 204. A profile that isn't there is 404, a bad name 400,
+and a file that can't be removed 500. It doesn't need a camera or open the file, so a broken
+profile can be deleted.
 
 `POST /api/captures` takes
 `{"id": "123", "side": "obverse", "profile": "20mm tube, infinity", "replace": false}`, where
@@ -728,9 +743,24 @@ After that the page only compares. While a dropdown shows another value than the
 whatever the reason, a note below `Take photo` says so, such as `Shutter is 1/30, but macro
 uses 1/60.`, and whether the camera doesn't offer the profile's value. The button
 `Set the profile's settings` with it sets those that the camera offers. The note goes away
-by itself when they match, and if the button had the focus, `Take photo` gets it. A held Enter
-doesn't press `Take photo`, so it can't go on to take a photo. The note follows the dropdowns,
-so it also follows the page's read every second. The values are compared as text, so a profile needs the camera's own names for them.
+by itself when they match, and if the button had the focus, `Take photo` gets it. The note
+follows the dropdowns, so it also follows the page's read every second. The values are compared
+as text, so a profile needs the camera's own names for them.
+
+`Create` makes a profile with the name in the field `New profile`, and so does Enter in the
+field. Like a photo, it first sends the changes of the exposure that wait, and makes no
+profile if the camera refuses one. The line below the box then says what the profile has, and
+that it can't take photos yet, or why it was not made. The new profile is in the dropdown but
+isn't chosen. A second press before the answer does nothing.
+
+`Delete profile` asks first, and the focus goes to `Keep it`. After `Delete it` nothing is
+chosen, the line below the box says so, and the focus goes to the dropdown. Another choice
+closes the question. A profile that was deleted elsewhere goes from the dropdown in the same
+way. The camera keeps its settings. Other open pages have the old list until they are loaded
+again.
+
+Some of these buttons move the focus to another one. So a held Enter presses a button in this
+box, or `Take photo`, only once, and can't go on to make or delete a profile or take a photo.
 
 The box "Photo", below that, has the coin id, obverse or reverse, and `Take photo`. Enter in
 the id field takes the photo too. The photo is taken with the camera's settings as they are,
@@ -746,10 +776,10 @@ that too. The note stays when the box hides, such as when coinbench stops during
 coinbench stops answering, the note says that the photo may still have been saved.
 
 While a photo is taken, on every open page, the exposure controls, the magnification
-buttons, a click on the picture, `Take photo` and `Set the profile's settings` are disabled. A
-page knows of its own photo from its request, and of another page's from `running` in the
-status. Another page's photo shows as `A photo is being taken`, and a press during it as `Not
-saved: a photo is being taken`. A question about replacing a photo stays open, its buttons
+buttons, a click on the picture, `Create`, `Take photo` and `Set the profile's settings` are
+disabled. A page knows of its own photo from its request, and of another page's from `running`
+in the status. Another page's photo shows as `A photo is being taken`, and a press during it as
+`Not saved: a photo is being taken`. A question about replacing a photo stays open, its buttons
 disabled until the other photo is done, and a change of the id, the side or the profile closes
 it. The photo lasts until its JPEG is saved. The coin id, the side and the profile stay
 usable. A change of the exposure that hasn't been sent yet when `Take photo` is pressed is
