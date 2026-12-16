@@ -894,6 +894,15 @@ func TestBusyCamera(t *testing.T) {
 	p.passTime(time.Second)
 	p.waitExposure("with the camera still busy", "100 1/60 8", "Not changed: the camera is busy")
 	p.wantShows("with the camera still busy", watching)
+
+	cam.set(func() { cam.fail = fmt.Errorf("%w, try again (libgphoto2 error -110)", camera.ErrNotReady) })
+	const notReady = "Not changed: the camera is not ready, try again (libgphoto2 error -110)"
+	p.choose("iso=400")
+	p.send()
+	p.waitExposure("after a change that the camera was not ready for", "100 1/60 8", notReady)
+	p.passTime(time.Second)
+	p.waitExposure("with the camera still not ready", "100 1/60 8", notReady)
+	p.wantShows("with the camera still not ready", watching)
 }
 
 func TestValueOutsideTheChoices(t *testing.T) {

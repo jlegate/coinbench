@@ -58,7 +58,7 @@ const (
 func newSession(t *testing.T, open func() (camera.Camera, error)) *session.Session {
 	t.Helper()
 	s := session.New(open)
-	t.Cleanup(s.Close)
+	t.Cleanup(func() { s.Close() })
 	return s
 }
 

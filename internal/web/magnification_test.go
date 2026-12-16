@@ -155,6 +155,7 @@ func TestMagnificationWhenTheCameraFails(t *testing.T) {
 	}{
 		{errors.New("the camera said no"), http.StatusInternalServerError},
 		{fmt.Errorf("the cable: %w", camera.ErrDisconnected), http.StatusServiceUnavailable},
+		{fmt.Errorf("%w, try again (libgphoto2 error -110)", camera.ErrNotReady), http.StatusServiceUnavailable},
 	} {
 		fake := camera.NewFake()
 		ts := startConnected(t, fake)

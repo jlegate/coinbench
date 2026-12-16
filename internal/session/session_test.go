@@ -24,6 +24,10 @@ type recorder struct {
 	overlaps atomic.Int32
 	frames   atomic.Int32 // asked for, whether or not they failed
 	failStop atomic.Bool  // fails the next StopLiveView()
+	stops    atomic.Int32 // calls of StopLiveView()
+	unsure   atomic.Int32 // how many of them get ErrNotConfirmed
+	maybeOn  atomic.Bool  // the next one gets ErrMaybeOn
+	closeErr error        // what Close() returns
 }
 
 func newRecorder() *recorder {
@@ -54,13 +58,23 @@ func (r *recorder) StopLiveView() error {
 	if r.failStop.Swap(false) {
 		return errBoom
 	}
-	return r.Fake.StopLiveView()
+	r.stops.Add(1)
+	if err := r.Fake.StopLiveView(); err != nil {
+		return err
+	}
+	if r.maybeOn.Swap(false) {
+		return fmt.Errorf("%w: no answer", camera.ErrMaybeOn)
+	}
+	if r.unsure.Add(-1) >= 0 {
+		return fmt.Errorf("%w: no report", camera.ErrNotConfirmed)
+	}
+	return nil
 }
 
 func (r *recorder) Close() error {
 	defer r.call()()
 	time.Sleep(closeTime) // shows who doesn't wait for it
-	return r.Fake.Close()
+	return errors.Join(r.closeErr, r.Fake.Close())
 }
 
 func (r *recorder) closed() bool {
@@ -111,7 +125,7 @@ func startWith(t *testing.T, cameras ...camera.Camera) (*Session, *opens) {
 		began:   time.Now(),
 	}
 	s := New(o.open)
-	t.Cleanup(s.Close)
+	t.Cleanup(func() { s.Close() })
 	synctest.Wait()
 	return s, o
 }
@@ -348,6 +362,99 @@ func TestStopFailsOnce(t *testing.T) {
 	})
 }
 
+func TestStopNotConfirmed(t *testing.T) {
+	for _, unsure := range []int32{0, 1, 4} {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRecorder()
+			s := start(t, r)
+			v := watch(t, s)
+			nextFrame(t, v)
+			watch(t, s).Close() // one that has left is no reason to hurry
+
+			r.unsure.Store(unsure)
+			v.Close()
+			for tries := range unsure + 1 {
+				time.Sleep(100 * time.Millisecond)
+				if got := r.stops.Load(); got != tries+1 {
+					t.Errorf("not confirmed %d times: %d stops, want %d", unsure, got, tries+1)
+				}
+				// The user can do nothing about it, and commands don't wait.
+				wantStatus(t, s, connected)
+				asked := time.Now()
+				if err := s.Do(t.Context(), nothing); err != nil || time.Since(asked) != 0 {
+					t.Errorf("a command: %v after %v", err, time.Since(asked))
+				}
+				time.Sleep(400 * time.Millisecond)
+			}
+			time.Sleep(time.Minute)
+			if got := r.stops.Load(); got != unsure+1 {
+				t.Errorf("not confirmed %d times: %d stops in the end", unsure, got)
+			}
+		})
+	}
+
+	t.Run("no answer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRecorder()
+			s := start(t, r)
+			v := watch(t, s)
+			nextFrame(t, v)
+			r.maybeOn.Store(true)
+			v.Close()
+			time.Sleep(time.Minute)
+			if got := r.stops.Load(); got != 1 {
+				t.Errorf("%d stops, want 1", got)
+			}
+			// It stays until live view works again.
+			silent := connected
+			silent.Error = "live view may still be on: no answer"
+			wantStatus(t, s, silent)
+			nextFrame(t, watch(t, s))
+			wantStatus(t, s, connected)
+		})
+	})
+	t.Run("a new viewer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRecorder()
+			s := start(t, r)
+			v := watch(t, s)
+			nextFrame(t, v)
+			r.unsure.Store(100)
+			v.Close()
+			time.Sleep(100 * time.Millisecond)
+
+			came := time.Now()
+			v = watch(t, s)
+			nextFrame(t, v)
+			if took := time.Since(came); took >= frameRetryDelay/2 {
+				t.Errorf("the first frame came after %v", took)
+			}
+			wantStatus(t, s, connected)
+			time.Sleep(2 * time.Second)
+			if got := r.stops.Load(); got != 1 || !r.LiveView() {
+				t.Errorf("%d stops, live view on %v with a viewer", got, r.LiveView())
+			}
+		})
+	})
+	// Another failure keeps its wait.
+	t.Run("a new viewer after a stop that failed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRecorder()
+			s := start(t, r)
+			v := watch(t, s)
+			nextFrame(t, v)
+			r.failStop.Store(true)
+			v.Close()
+			time.Sleep(100 * time.Millisecond)
+			came := time.Now()
+			nextFrame(t, watch(t, s))
+			if took := time.Since(came); took < frameRetryDelay/2 {
+				t.Errorf("the first frame came after %v", took)
+			}
+		})
+	})
+}
+
 func TestClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newRecorder()
@@ -394,6 +501,37 @@ func TestClose(t *testing.T) {
 			t.Errorf("Watch after Close: got %v, want %v", err, ErrNotConnected)
 		}
 		s.Close()
+	})
+}
+
+func TestCloseReturnsTheCamerasError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRecorder()
+		r.closeErr = errBoom
+		s := start(t, r)
+		for i := range 2 {
+			if err := s.Close(); !errors.Is(err, errBoom) {
+				t.Errorf("Close %d: got %v, want %v", i+1, err, errBoom)
+			}
+		}
+		if !r.closed() {
+			t.Error("the camera is still open")
+		}
+
+		if err := start(t, newRecorder()).Close(); err != nil {
+			t.Errorf("a camera that closes well: got %v", err)
+		}
+
+		// The page has shown that this one went away, so Close() has no camera.
+		gone := newRecorder()
+		gone.closeErr = errBoom
+		s = start(t, gone)
+		watch(t, s)
+		gone.Disconnect()
+		time.Sleep(time.Second)
+		if err := s.Close(); err != nil {
+			t.Errorf("a camera that went away before: got %v", err)
+		}
 	})
 }
 

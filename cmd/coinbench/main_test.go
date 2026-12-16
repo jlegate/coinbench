@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"image/jpeg"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -53,6 +55,9 @@ var opens = map[string]func() (camera.Camera, error){
 	"slow": func() (camera.Camera, error) {
 		return slow{loud{camera.NewFake()}}, nil
 	},
+	"unsure": func() (camera.Camera, error) {
+		return unsure{slow{loud{camera.NewFake()}}}, nil
+	},
 	// A camera whose photo never ends.
 	"stuckphoto": func() (camera.Camera, error) {
 		return stuckPhoto{loud{camera.NewFake()}}, nil
@@ -86,6 +91,16 @@ func (c slow) Close() error {
 	fmt.Fprintln(os.Stderr, "test: camera closing")
 	time.Sleep(time.Second)
 	return c.loud.Close()
+}
+
+// unsure can't tell whether live view is off.
+type unsure struct {
+	slow
+}
+
+func (c unsure) Close() error {
+	c.slow.Close()
+	return errors.New("live view may still be on")
 }
 
 type stuckPhoto struct {
@@ -404,6 +419,27 @@ func TestSecondInterruptWaits(t *testing.T) {
 	}
 }
 
+// Also while the camera is asked whether live view is off.
+func TestLiveViewMayStillBeOn(t *testing.T) {
+	c := start(t, "unsure", "-port", "0")
+	waitStatus(t, c.url(t), `{"camera":{"connected":true,"model":"Fake camera"}}`)
+
+	c.signal(t, syscall.SIGINT)
+	for _, want := range []string{"coinbench: closing the camera", "test: camera closing"} {
+		if line := c.line(t); line != want {
+			t.Fatalf("printed %q, want %q", line, want)
+		}
+	}
+	c.signal(t, syscall.SIGINT)
+	lines, end := c.end(t)
+	if end != "exit status 1" {
+		t.Errorf("ended with %q, want exit status 1", end)
+	}
+	if want := []string{"test: camera closed", "coinbench: live view may still be on"}; !slices.Equal(lines, want) {
+		t.Errorf("printed %q, want %q", lines, want)
+	}
+}
+
 func TestSecondInterruptQuits(t *testing.T) {
 	c := start(t, "stuck", "-port", "0")
 	url := c.url(t)
@@ -422,8 +458,8 @@ func TestSecondInterruptQuits(t *testing.T) {
 	if line := c.line(t); line != want {
 		t.Fatalf("printed %q, want %q", line, want)
 	}
-	if waited := time.Since(first); waited < 5*time.Second {
-		t.Errorf("it gave the camera %v, want 5 s", waited)
+	if waited := time.Since(first); waited < 8*time.Second {
+		t.Errorf("it gave the camera %v, want 8 s", waited)
 	}
 	c.signal(t, syscall.SIGINT)
 	if lines, end := c.end(t); end != "signal: interrupt" || len(lines) != 0 {
@@ -645,9 +681,9 @@ func TestInterruptDuringAStuckPhoto(t *testing.T) {
 	if line := c.lineWithin(t, 2*patience); line != want {
 		t.Fatalf("printed %q, want %q", line, want)
 	}
-	// 2 s for the photo, 5 s for the camera.
-	if waited := time.Since(first); waited < 7*time.Second || waited > 9*time.Second {
-		t.Errorf("the prompt came after %v, want 7 s", waited)
+	// 2 s for the photo, 8 s for the camera.
+	if waited := time.Since(first); waited < 10*time.Second || waited > 12*time.Second {
+		t.Errorf("the prompt came after %v, want 10 s", waited)
 	}
 	c.signal(t, syscall.SIGINT)
 	if lines, end := c.end(t); end != "signal: interrupt" || len(lines) != 0 {
