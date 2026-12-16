@@ -81,7 +81,7 @@ To take a photo, type the coin's id in the box "Photo", choose the side and pres
 names. By default that is `photos` in the folder that coinbench was started in. If the photo
 is there already, the page asks whether to replace it, with its JPEG and its photo record.
 While a photo is taken, the exposure and magnification controls are greyed on every open
-page. While the shutter is slower than 1 s, a note beside the button says so, and the photo
+page. While the shutter is slower than 1 s, a note below the button says so, and the photo
 is still taken.
 Ctrl-C during a photo lets it finish and saves it first.
 
@@ -91,6 +91,11 @@ to and is about as bright as the camera's own JPEG. With a profile, coinbench co
 color and the brightness from the background, and the page says how far off the exposure
 was. It warns when that is a lot. When the background is too bright to correct, it warns too
 and makes no JPEG, but the RAW file is kept.
+
+Choosing a profile sets the camera to the profile's ISO, shutter and aperture. You can still
+change them. While one differs from the profile's, a note below `Take photo` says which, and
+the button `Set the profile's settings` puts them back. `Take photo` uses the camera's settings
+as they are, and the page says afterwards what differed.
 
 Beside each corrected JPEG, coinbench saves a photo record, `<id>-<side>.json`. It holds a
 copy of the profile, so you can still see what the JPEG was made with after the profile

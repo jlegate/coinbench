@@ -17,6 +17,7 @@ const levels = document.getElementById("levels");
 const cantMagnify = document.getElementById("cant-magnify");
 const magnifyHint = document.getElementById("magnify-hint");
 const magnifyNote = document.getElementById("magnify-note");
+const profileBox = document.getElementById("profiles");
 const photoForm = document.getElementById("photo-form");
 const photo = document.getElementById("photo");
 const coinID = document.getElementById("coin-id");
@@ -24,6 +25,8 @@ const profile = document.getElementById("profile");
 const profileNote = document.getElementById("profile-note");
 const takeButton = document.getElementById("take-photo");
 const slowNote = document.getElementById("slow-note");
+const differsNote = document.getElementById("differs-note");
+const setButton = document.getElementById("set-profile");
 const question = document.getElementById("question");
 const questionText = document.getElementById("question-text");
 const photoNote = document.getElementById("photo-note");
@@ -71,6 +74,8 @@ let busy = false;
 let focused = null;
 // The capture that the question asks about.
 let asked;
+// What the list said about each profile, by its name.
+const profiles = new Map();
 
 async function readStatus() {
   const response = await fetch(`/api/status?stream=${stream}`);
@@ -141,6 +146,7 @@ async function readSettings() {
     unreadable = true;
     showBusy();
     showSlow();
+    showDiffers();
     const note = `Can't set the exposure: ${body.error}`;
     // A screen reader reads the note out each time it is written.
     if (exposureNote.textContent !== note) {
@@ -160,9 +166,10 @@ async function readSettings() {
   }
   showNudges();
   showSlow();
+  showDiffers();
 }
 
-// showSlow writes the note beside the button while the shutter's dropdown
+// showSlow writes the note below the button while the shutter's dropdown
 // shows a value that the server calls slow.
 function showSlow() {
   const { value } = document.getElementById("shutter");
@@ -173,10 +180,62 @@ function showSlow() {
   }
 }
 
+// differences returns a list of the exposure dropdowns that show another value
+// than the chosen profile's. A setting that the profile doesn't have is never in
+// it, and neither is an empty dropdown.
+function differences() {
+  const chosen = profiles.get(profile.value);
+  return Array.from(selects)
+    .filter((select) => select.value && chosen?.[select.id] && chosen[select.id] !== select.value)
+    .map((select) => {
+      const wanted = chosen[select.id];
+      const offered = Array.from(select.options).some((option) => option.value === wanted && !option.disabled);
+      return { select, wanted, offered };
+    });
+}
+
+// showDiffers says below the button which exposure dropdowns differ from the
+// chosen profile, and shows the button that sets them.
+function showDiffers() {
+  const differs = differences();
+  const note = differs
+    .map(({ select, wanted, offered }) => {
+      const sentence = `${select.labels[0].textContent} is ${select.value}, but ${profile.value} uses ${wanted}.`;
+      return offered ? sentence : `${sentence} The camera does not offer ${wanted}.`;
+    })
+    .join(" ");
+  if (differsNote.textContent !== note) {
+    differsNote.textContent = note;
+  }
+  const hide = !differs.some(({ offered }) => offered);
+  if (hide && document.activeElement === setButton) {
+    takeButton.focus();
+  }
+  setButton.hidden = hide;
+}
+
+// setProfile puts the chosen profile's values in the exposure dropdowns, as if
+// the user had chosen them there.
+function setProfile() {
+  // The camera would only say that it is busy.
+  if (busy) {
+    return;
+  }
+  const differs = differences().filter(({ offered }) => offered);
+  // All of them first, as changeSetting() also says what still differs.
+  for (const { select, wanted } of differs) {
+    select.value = wanted;
+  }
+  for (const { select } of differs) {
+    changeSetting(select);
+  }
+}
+
 function changeSetting(select) {
   exposureNote.textContent = "";
   showNudges();
   showSlow();
+  showDiffers();
   if (!waiting.has(select.id)) {
     setTimeout(() => sendLater(select), sendDelay);
   }
@@ -231,6 +290,7 @@ async function sendSetting(select) {
   showSetting(select, settings[select.id]);
   showNudges();
   showSlow();
+  showDiffers();
   return true;
 }
 
@@ -248,6 +308,7 @@ function showBusy() {
   // Not the whole box: the sharpness line's controls ask the camera nothing.
   levels.disabled = busy;
   takeButton.disabled = busy;
+  setButton.disabled = busy;
   // Another page's photo leaves the question, which waits for it.
   for (const button of question.querySelectorAll("button")) {
     button.disabled = busy;
@@ -359,8 +420,11 @@ async function capture(request) {
 
 // savedLines returns the note's lines for a photo that was saved, with or
 // without a JPEG.
-function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpegError, recordError, whiteBalance, profile }) {
+function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpegError, recordError, whiteBalance, profile, differs = [] }) {
   const lines = [`Saved ${jpeg ? `${file} and ${jpeg}` : file} in ${folder}`];
+  for (const { setting, camera: had, profile: wanted } of differs) {
+    lines.push(`Taken with ${setting === "iso" ? "ISO" : setting} ${had}, but ${profile} uses ${wanted}.`);
+  }
   if (af) {
     lines.push("Warning: the lens is on AF, so the camera may have refocused. Set it to MF.");
   }
@@ -368,7 +432,8 @@ function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpe
     lines.push(exposureLine(profile, exposureError));
   }
   if (large) {
-    lines.push("Warning: that is a lot. The light or the camera may have moved.");
+    // With another setting the reason is on a line above.
+    lines.push(differs.length > 0 ? "Warning: that is a lot." : "Warning: that is a lot. The light or the camera may have moved.");
   }
   if (clipped) {
     lines.push("Warning: no JPEG. The sampling region is clipped, so the photo is too bright to correct.");
@@ -406,7 +471,10 @@ async function readProfiles() {
       problem(body.error);
       return;
     }
-    profile.append(...body.profiles.map((name) => new Option(name, name)));
+    for (const listed of body.profiles) {
+      profiles.set(listed.name, listed);
+      profile.append(new Option(listed.name, listed.name));
+    }
   } catch {
     problem("the list of profiles could not be read");
   }
@@ -533,6 +601,7 @@ async function update() {
     }
     // A paused page leaves the camera alone. readSettings() shows the controls.
     const watched = status.camera.connected && paused.hidden;
+    profileBox.hidden = !watched;
     photo.hidden = !watched;
     if (!watched) {
       exposure.hidden = true;
@@ -546,6 +615,7 @@ async function update() {
     hideLive();
     exposure.hidden = true;
     magnify.hidden = true;
+    profileBox.hidden = true;
     photo.hidden = true;
     setRunning("");
   }
@@ -608,6 +678,21 @@ photoForm.addEventListener("submit", (event) => {
 // The question is about the id, the side and the profile of its photo.
 photoForm.addEventListener("input", () => {
   question.hidden = true;
+});
+
+profile.addEventListener("change", () => {
+  question.hidden = true;
+  setProfile();
+  showDiffers();
+});
+
+setButton.addEventListener("click", setProfile);
+
+// A held Enter on another button can move the focus here. It takes no photo.
+takeButton.addEventListener("keydown", (event) => {
+  if (event.repeat && event.key === "Enter") {
+    event.preventDefault();
+  }
 });
 
 document.getElementById("replace").addEventListener("click", () => {

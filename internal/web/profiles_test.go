@@ -6,9 +6,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/jlegate/coinbench/internal/camera"
 	"github.com/jlegate/coinbench/internal/profile"
 )
 
@@ -28,6 +32,16 @@ func testProfile() profile.Profile {
 		JPEGLevel:      0.8,
 		Tolerance:      0.2,
 	}
+}
+
+// sideProfile has settings that a testCamera offers. It starts with others.
+func sideProfile() profile.Profile {
+	p := testProfile()
+	p.Name = "side"
+	p.ISO = "400"
+	p.Shutter = "1/30"
+	p.Aperture = "11"
+	return p
 }
 
 func (ts *testServer) saveProfile(t *testing.T, p profile.Profile) {
@@ -50,15 +64,17 @@ func TestProfilesList(t *testing.T) {
 	ts.wantProfiles(t, `{"profiles":[]}`)
 	wantNoFolder(t, ts.profiles.Dir)
 
-	for _, name := range []string{"tube", "macro"} {
-		p := testProfile()
-		p.Name = name
-		ts.saveProfile(t, p)
-	}
+	ts.saveProfile(t, sideProfile())
+	noAperture := sideProfile()
+	noAperture.Name = "macro"
+	noAperture.Aperture = ""
+	ts.saveProfile(t, noAperture)
 	if err := os.WriteFile(filepath.Join(ts.profiles.Dir, "broken.json"), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ts.wantProfiles(t, `{"profiles":["broken","macro","tube"]}`)
+	ts.wantProfiles(t, `{"profiles":[{"name":"broken"},`+
+		`{"name":"macro","iso":"400","shutter":"1/30"},`+
+		`{"name":"side","iso":"400","aperture":"11","shutter":"1/30"}]}`)
 
 	if resp, _ := ts.do(t, "POST", "/api/profiles", nil); resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("POST: got %d, want 405", resp.StatusCode)
@@ -159,4 +175,160 @@ func TestCaptureBadProfile(t *testing.T) {
 			wantNoFolder(t, ts.dir)
 		})
 	}
+}
+
+// noShutterCamera is a photoCamera whose shutter can't be read.
+type noShutterCamera struct {
+	*photoCamera
+}
+
+func (c noShutterCamera) Setting(s camera.Setting) (string, []string, error) {
+	value, choices, err := c.photoCamera.Setting(s)
+	if s == camera.Shutter {
+		return "", nil, errors.New("the camera said no")
+	}
+	return value, choices, err
+}
+
+func TestCaptureDiffers(t *testing.T) {
+	iso := difference{
+		Setting: camera.ISO,
+		Camera:  "100",
+		Profile: "400",
+	}
+	shutter := difference{
+		Setting: camera.Shutter,
+		Camera:  "1/60",
+		Profile: "1/30",
+	}
+	aperture := difference{
+		Setting: camera.Aperture,
+		Camera:  "8",
+		Profile: "11",
+	}
+	for _, tt := range []struct {
+		name     string
+		settings [3]string // the profile's ISO, shutter and aperture
+		failing  bool      // the shutter can't be read
+		want     []difference
+		reads    int
+	}{
+		{"all", [3]string{"400", "1/30", "11"}, false, []difference{iso, shutter, aperture}, 3},
+		{"the shutter", [3]string{"100", "1/30", "8"}, false, []difference{shutter}, 3},
+		{"none", [3]string{"100", "1/60", "8"}, false, nil, 3},
+		{"only an aperture in the profile", [3]string{"", "", "11"}, false, []difference{aperture}, 1},
+		{"no settings in the profile", [3]string{}, false, nil, 0},
+		{"a read that fails", [3]string{"400", "1/30", "11"}, true, []difference{iso}, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			photos := newPhotoCamera()
+			var cam camera.Camera = photos
+			if tt.failing {
+				cam = noShutterCamera{photos}
+			}
+			ts := startConnected(t, cam)
+			p := sideProfile()
+			p.ISO, p.Shutter, p.Aperture = tt.settings[0], tt.settings[1], tt.settings[2]
+			ts.saveProfile(t, p)
+			// What the photo had counts, and not what the camera has after it.
+			photos.setPhoto(func() {
+				photos.during = func() {
+					photos.set(func() { photos.settings[camera.ISO] = offers("800", "800") })
+				}
+			})
+
+			a := ts.capture(t, captureWith("1", "side", false))
+			if a.code != http.StatusCreated || !slices.Equal(a.Differs, tt.want) {
+				t.Errorf("got %d %s, want 201 and %+v", a.code, a.body, tt.want)
+			}
+			if tt.want == nil && strings.Contains(a.body, "differs") {
+				t.Errorf("got %s, want no differs", a.body)
+			}
+			wantFile(t, filepath.Join(ts.dir, "1-obverse.dng"), "photo 1")
+			photos.wantCalls(t, tt.reads, "")
+			if got := strings.Join(photos.shutters, " "); got != "1/60" {
+				t.Errorf("the photo was taken at %s, want the camera's 1/60", got)
+			}
+		})
+	}
+}
+
+// readHookCamera is a photoCamera that runs afterRead after the aperture is
+// read, which is the last setting compared.
+type readHookCamera struct {
+	*photoCamera
+	afterRead func()
+}
+
+func (c readHookCamera) Setting(s camera.Setting) (string, []string, error) {
+	value, choices, err := c.photoCamera.Setting(s)
+	if s == camera.Aperture {
+		c.afterRead()
+	}
+	return value, choices, err
+}
+
+// A change that arrives between the comparison and the photo waits for the photo.
+func TestNoChangeBetweenComparisonAndPhoto(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := profile.Store{Dir: t.TempDir()}
+		p := sideProfile()
+		p.ISO, p.Shutter, p.Aperture = "100", "1/60", "8"
+		if err := store.Save(p, true); err != nil {
+			t.Fatal(err)
+		}
+		var server *Server
+		send := func(method, path, body string) *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			server.routes().ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+			return w
+		}
+		photos := newPhotoCamera()
+		changed := make(chan *httptest.ResponseRecorder, 1)
+		cam := readHookCamera{photos, func() {
+			go func() {
+				changed <- send("PUT", "/api/settings", change(camera.Shutter, "1/30"))
+			}()
+			// Until the change waits for the camera.
+			time.Sleep(time.Second)
+		}}
+		sess := newSession(t, func() (camera.Camera, error) { return cam, nil })
+		synctest.Wait()
+		server = New(sess, t.TempDir(), store, nil)
+
+		w := send("POST", "/api/captures", captureWith("1", "side", false))
+		if w.Code != http.StatusCreated || strings.Contains(w.Body.String(), "differs") {
+			t.Errorf("got %d %s, want 201 and no differs", w.Code, w.Body)
+		}
+		if got := strings.Join(photos.shutters, " "); got != "1/60" {
+			t.Errorf("the photo was taken at %s, want the compared 1/60", got)
+		}
+		if w := <-changed; w.Code != http.StatusNoContent {
+			t.Errorf("the change: got %d %s, want 204", w.Code, w.Body)
+		}
+	})
+}
+
+// A capture without a profile, or without a photo, asks the camera for no setting.
+func TestCaptureReadsNoSettings(t *testing.T) {
+	cam := newPhotoCamera()
+	ts := startConnected(t, cam)
+	ts.saveProfile(t, sideProfile())
+	unfinished := sideProfile()
+	unfinished.Name = "unfinished"
+	unfinished.Target = 0
+	ts.saveProfile(t, unfinished)
+
+	a := ts.capture(t, captureOf("1", "obverse", false))
+	if a.code != http.StatusCreated || strings.Contains(a.body, "differs") {
+		t.Errorf("without a profile: got %d %s, want 201 and no differs", a.code, a.body)
+	}
+	if a := ts.capture(t, captureWith("1", "side", false)); a.code != http.StatusConflict {
+		t.Errorf("onto a photo: got %d %s, want 409", a.code, a.body)
+	}
+	if a := ts.capture(t, captureWith("2", "unfinished", false)); a.code != http.StatusBadRequest {
+		t.Errorf("with an unfinished profile: got %d %s, want 400", a.code, a.body)
+	}
+	cam.wantCalls(t, 0, "")
+	cam.wantPhotos(t, 1)
 }

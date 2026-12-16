@@ -34,8 +34,26 @@ h1 {
 
 #exposure,
 #magnify,
+#profiles,
 #photo {
   margin: 1rem 0;
+}
+
+/* A long name doesn't make the box wider than its place. */
+#profiles {
+  min-width: 0;
+}
+
+#profile {
+  max-width: 100%;
+}
+
+/* These can hold a long name without spaces. */
+#differs-note,
+#question-text,
+#profile-note,
+#photo-note {
+  overflow-wrap: anywhere;
 }
 
 #side {
@@ -67,8 +85,16 @@ h1 {
   margin-left: 1rem;
 }
 
-#slow-note {
-  margin-left: 0.5rem;
+/* Each on a line of its own, and without a gap while it is empty. */
+#slow-note,
+#differs-note {
+  display: block;
+}
+
+#slow-note:not(:empty),
+#differs-note:not(:empty),
+#set-profile {
+  margin-top: 0.5rem;
 }
 
 #profile-note,
@@ -174,9 +200,13 @@ h1 {
     margin: 0.5rem 0 0;
   }
 
-  /* On a line of its own, so the profile stays next to its label. */
+  /* On a line of its own, as it doesn't fit beside the coin id. */
   #side {
     display: block;
     margin: 0.5rem 0;
+  }
+
+  #take-photo {
+    margin-left: 0;
   }
 }

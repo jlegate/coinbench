@@ -370,7 +370,9 @@ file when a field is misspelled or a value is out of range.
 
 1. Choose the ISO, the aperture and a starting shutter.
 2. Drag a rectangle over bare background to set the sampling region.
-3. Take a photo. Adjust the shutter and repeat until it looks right.
+3. Take a photo. Adjust the shutter and repeat until it looks right. With a profile chosen,
+   the page says that the shutter differs from the profile's. The photo is taken with the
+   shutter that you set, and the profile keeps its own.
 4. Check the target. coinbench fills it in from the photo, and you can edit it.
 5. Put the grey card at coin height, with the background visible beside it.
 6. Take a photo of the card. coinbench works out the tint from it.
@@ -499,7 +501,8 @@ When you press capture, coinbench:
 1. Checks the coin id, the side and the profile, that it can save in the folder, and that
    the photo isn't there yet. That is any file named `<id>-<side>` plus one ending, such as
    `123-obverse.cr2` or `123-obverse.jpg`. It reports any problem before it takes the photo.
-2. Takes the photo and downloads the RAW file.
+2. With a profile, reads which of the camera's ISO, shutter and aperture differ from the
+   profile's. It changes none of them. Then it takes the photo and downloads the RAW file.
 3. Saves the RAW file.
 4. Measures the sampling region, then corrects and renders the photo.
 5. Saves the JPEG next to the RAW file, and with a profile the photo record too.
@@ -581,7 +584,7 @@ sharper, and the best value so far. To focus, move the camera until the number p
 | `POST`, `DELETE /api/highlights` | Start or cancel a highlight check |
 | `GET /api/photos` | List saved photos |
 | `POST /api/jpegs` | Make a JPEG from a saved RAW file |
-| `GET /api/profiles` | List the names of the profiles |
+| `GET /api/profiles` | List the profiles with their camera settings |
 | `POST`, `DELETE /api/profiles` | Save or delete a profile. Planned |
 | `POST`, `DELETE /api/calibration` | Start or cancel calibration |
 
@@ -592,8 +595,10 @@ running. A start while a calibration is running will too.
 `GET /api/status` has `"running": "capture"` while a photo is taken, and no `running`
 otherwise.
 
-`GET /api/profiles` answers `{"profiles": ["20mm tube, infinity"]}`, sorted, with broken
-ones in it too. A folder that can't be read is 500 with the reason. coinbench starts also
+`GET /api/profiles` answers
+`{"profiles": [{"name": "20mm tube, infinity", "iso": "100", "aperture": "8", "shutter": "1/60"}]}`,
+sorted by name. A setting that the profile doesn't have is left out, and a broken profile has
+only its name. A folder that can't be read is 500 with the reason. coinbench starts also
 when it can't work out where that folder is. It then prints why, and everything that needs a
 profile is 500 with that reason.
 
@@ -605,6 +610,11 @@ failed, with 201 and
 `"af": true` when the lens was on AF. With a profile the answer also has:
 
 - `profile`, its name
+- `differs`, the settings that the photo had and the profile has otherwise, such as
+  `[{"setting": "shutter", "camera": "1/30", "profile": "1/60"}]`. A setting that the profile
+  doesn't have is never in it. It's left out when nothing differs. When a setting can't be
+  read, that one and those after it, in the order ISO, shutter, aperture, aren't compared,
+  and the photo is taken anyway
 - `exposureError`, in stops, over 0 when the photo is too dark. It's left out when the
   background could not be measured
 - `"large": true` when that error is large
@@ -706,33 +716,47 @@ that is not a number, or a part outside the frame or under 3 pixels returns 400.
 that isn't open or has had no frame yet returns 404, and a frame that can't be read 500. It
 never asks the camera, so it answers at once while the camera is busy.
 
-The box "Photo", below the magnification, has the coin id, obverse or
-reverse, the profile, and `Take photo`. Enter in the id field takes the photo too. The id,
-the side and the profile stay as they are after a photo. The profiles are a dropdown that
-starts with `None, plain JPEG`. The page reads their names once, when it opens. If it can't,
-a line below the box says why and to load the page again, and photos without a profile still
-work. Choosing a profile changes nothing on the camera.
+The box "Profile", below the magnification, has a dropdown with the profiles that starts with
+`None, plain JPEG`. The page reads the profiles once, when it opens. If it can't, a line below
+the box says why and to load the page again, and photos without a profile still work. After an
+edit of a profile's file, the page has the old settings until it is loaded again.
+
+Choosing a profile sets the camera's ISO, shutter and aperture to the profile's, as if you had
+chosen them in their dropdowns. A setting that the profile doesn't have stays as it is. `None`
+changes nothing, and neither does a choice during a photo or while the settings can't be read.
+After that the page only compares. While a dropdown shows another value than the profile's,
+whatever the reason, a note below `Take photo` says so, such as `Shutter is 1/30, but macro
+uses 1/60.`, and whether the camera doesn't offer the profile's value. The button
+`Set the profile's settings` with it sets those that the camera offers. The note goes away
+by itself when they match, and if the button had the focus, `Take photo` gets it. A held Enter
+doesn't press `Take photo`, so it can't go on to take a photo. The note follows the dropdowns,
+so it also follows the page's read every second. The values are compared as text, so a profile needs the camera's own names for them.
+
+The box "Photo", below that, has the coin id, obverse or reverse, and `Take photo`. Enter in
+the id field takes the photo too. The photo is taken with the camera's settings as they are,
+also when they differ from the profile's. The id, the side and the profile stay as they are
+after a photo.
 
 Below the box a note says what became of the photo: the files and the folder, or the
-server's reason. With a profile it also names it and says how far the background was from
-the target. It warns, each time on a line of its own, when that is large, when the sampling
-region is clipped, when the lens was on AF, and when the white balance could not be read. If
-there is no JPEG for another reason, it gives that too. The note stays when the box hides,
-such as when coinbench stops during a photo. If coinbench stops answering, the note says
-that the photo may still have been saved.
+server's reason. With a profile it also names it, says which settings the photo had other than
+the profile's, and how far the background was from the target. It warns, each time on a line
+of its own, when that is large, when the sampling region is clipped, when the lens was on AF,
+and when the white balance could not be read. If there is no JPEG for another reason, it gives
+that too. The note stays when the box hides, such as when coinbench stops during a photo. If
+coinbench stops answering, the note says that the photo may still have been saved.
 
 While a photo is taken, on every open page, the exposure controls, the magnification
-buttons, a click on the picture and `Take photo` are disabled. A page knows of its own photo
-from its request, and of another page's from `running` in the status. Another page's photo
-shows as `A photo is being taken`, and a press during it as `Not saved: a photo is being
-taken`. A question about replacing a photo stays open, its buttons disabled until the other
-photo is done, and a change of the id, the side or the profile closes it. The photo lasts
-until its JPEG is saved. The coin id, the side and the profile stay usable. A change of the
-exposure that hasn't been sent yet when `Take photo` is pressed is sent first, and the page
-waits for every change on its way. If the camera refuses one, no photo is taken. While the
-shutter's dropdown shows a value that the server lists in `slow`, a note beside `Take photo`
-says that the shutter is slow. The photo is taken anyway. The page has no shutter times of
-its own.
+buttons, a click on the picture, `Take photo` and `Set the profile's settings` are disabled. A
+page knows of its own photo from its request, and of another page's from `running` in the
+status. Another page's photo shows as `A photo is being taken`, and a press during it as `Not
+saved: a photo is being taken`. A question about replacing a photo stays open, its buttons
+disabled until the other photo is done, and a change of the id, the side or the profile closes
+it. The photo lasts until its JPEG is saved. The coin id, the side and the profile stay
+usable. A change of the exposure that hasn't been sent yet when `Take photo` is pressed is
+sent first, and the page waits for every change on its way. If the camera refuses one, no
+photo is taken. While the shutter's dropdown shows a value that the server lists in `slow`, a
+note below `Take photo` says that the shutter is slow. The photo is taken anyway. The page
+has no shutter times of its own.
 
 There's no login. The server only listens on 127.0.0.1, and it checks the `Host`,
 `Origin` and `Sec-Fetch-Site` headers, since any website open in the same browser could

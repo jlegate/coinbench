@@ -638,7 +638,7 @@ func TestProfile(t *testing.T) {
 	out := t.TempDir()
 	url := start(t, "none", "-fake", "-port", "0", "-out", out).url(t)
 	waitStatus(t, url, connected)
-	if code, got := get(t, url+"api/profiles"); code != http.StatusOK || got != `{"profiles":["macro"]}` {
+	if code, got := get(t, url+"api/profiles"); code != http.StatusOK || got != `{"profiles":[{"name":"macro"}]}` {
 		t.Errorf("the profiles: got %d %s", code, got)
 	}
 	wantAnswer(t, url, `{"id":"1","side":"obverse","profile":"nope"}`, http.StatusBadRequest, `{"error":"unknown profile \"nope\""}`)
