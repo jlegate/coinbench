@@ -2,6 +2,7 @@ package web
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -59,6 +60,72 @@ func TestNarrowWindowStacksThePicture(t *testing.T) {
 	}
 	if view.X != controls.X {
 		t.Errorf("the picture starts at %v from the left, want %v like the controls", view.X, controls.X)
+	}
+}
+
+func TestLongProfileNameFits(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	long := sideProfile()
+	long.Name = strings.Repeat("longname", 25)
+	p, _ := profilesPage(t, cam, long)
+	p.typeID("1")
+	p.chooseProfile(long.Name)
+	p.nudge("Shutter darker")
+	p.click("take-photo")
+	waitFor(t, "the photo", func() bool { return strings.HasPrefix(p.photoNote(), "Saved") })
+	p.click("take-photo")
+	p.waitQuestion()
+	p.js(`
+		profileNote.textContent = profile.value;
+		showPhotoNote("Taken with shutter 1/45, but " + profile.value + " uses 1/30.");`)
+	for _, size := range []struct{ width, height int }{
+		{1826, 965},
+		{360, 800},
+	} {
+		p.resize(size.width, size.height)
+		wide := p.js(`(() => {
+			const { right } = document.getElementById("controls").getBoundingClientRect();
+			return ["profiles", "profile", "profile-note", "photo", "differs-note", "set-profile", "question-text", "photo-note"].filter((id) => {
+				const element = document.getElementById(id);
+				return !element.checkVisibility() || element.getBoundingClientRect().right > right || element.scrollWidth > element.clientWidth && element.clientWidth > 0;
+			}).join();
+		})()`)
+		if wide != `""` {
+			t.Errorf("at %v these don't show or don't fit: %s", size, wide)
+		}
+	}
+}
+
+func TestNotesBelowTakePhoto(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	p, _ := profilesPage(t, cam, sideProfile())
+	p.chooseProfile("side")
+	for _, size := range []struct{ width, height int }{
+		{1826, 965},
+		{773, 1000},
+	} {
+		p.resize(size.width, size.height)
+		empty := p.box("photo").Height
+		p.nudge("Shutter darker")
+		p.js(`slowNote.textContent = "The shutter is slow."`)
+		above := p.box("take-photo")
+		for _, id := range []string{"slow-note", "differs-note", "set-profile"} {
+			box := p.box(id)
+			if box.Y < above.Y+above.Height {
+				t.Errorf("at %v %s starts at %v, want it below %v", size, id, box.Y, above.Y+above.Height)
+			}
+			if left := p.box("slow-note").X; box.X != left {
+				t.Errorf("at %v %s starts at %v from the left, want %v like the first note", size, id, box.X, left)
+			}
+			above = box
+		}
+		p.js(`slowNote.textContent = ""`)
+		p.nudge("Shutter brighter")
+		if got := p.box("photo").Height; got != empty {
+			t.Errorf("at %v the box is %v high without the notes, want %v as before", size, got, empty)
+		}
 	}
 }
 

@@ -180,6 +180,14 @@ func (p *page) pressEnter() {
 	}
 }
 
+// holdEnter presses Enter long enough for the key to repeat.
+func (p *page) holdEnter() {
+	p.t.Helper()
+	for _, event := range []string{`"type": "keyDown"`, `"type": "keyDown", "autoRepeat": true`, `"type": "keyUp"`} {
+		p.input("Input.dispatchKeyEvent", fmt.Sprintf(`{%s, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"}`, event))
+	}
+}
+
 // click clicks the element with this id the way a screen reader does.
 func (p *page) click(id string) {
 	p.t.Helper()
@@ -744,7 +752,7 @@ func (p *page) countNoteWrites() {
 	p.js(`{
 		window.noteWrites = 0;
 		const count = (records) => { noteWrites += records.length; };
-		for (const id of ["photo-note", "slow-note"]) {
+		for (const id of ["photo-note", "slow-note", "differs-note"]) {
 			new MutationObserver(count).observe(document.getElementById(id), { subtree: true, childList: true, characterData: true });
 		}
 	}`)
@@ -824,7 +832,7 @@ func TestSlowShutterNote(t *testing.T) {
 	p.choose("shutter=2")
 	slowNote("at 2", slow("2"))
 	p.wantDisabled("at 2", "")
-	if got := p.js(`(document.getElementById("take-photo").ariaDescribedByElements ?? []).map((e) => e.id).join()`); got != `"slow-note"` {
+	if got := p.js(`(document.getElementById("take-photo").ariaDescribedByElements ?? []).map((e) => e.id).join()`); got != `"slow-note,differs-note"` {
 		t.Errorf("the button is described by %s", got)
 	}
 	p.choose("shutter=1")

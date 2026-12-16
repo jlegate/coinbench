@@ -131,6 +131,8 @@ type answer struct {
 	Clipped       bool     `json:"clipped"`
 	JPEGError     string   `json:"jpegError"`
 	RecordError   string   `json:"recordError"`
+
+	Differs []difference `json:"differs"`
 }
 
 func decodeAnswer(t *testing.T, code int, body string) answer {
