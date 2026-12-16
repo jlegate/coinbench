@@ -144,6 +144,10 @@ These affect the design:
   down. coinbench ignores it.
 - When a program was killed during live view, the camera stopped answering until its
   battery came out. So Ctrl-C always turns live view off and closes the camera first.
+- After each of 7 stops of live view, the camera reported within a few milliseconds that it
+  was off. libgphoto2 2.5.27 shows that only in its debug log.
+- Once, right after connecting, the camera refused a change as busy (libgphoto2 error -110).
+  It hasn't in 260 changes since, so nobody has measured how long that lasts.
 - coinbench downloads photos from the camera's memory. The camera doesn't write them
   to its card.
 - While the camera is plugged in over USB, its screen is off and its main dial is locked.
@@ -271,6 +275,34 @@ A photo is one command, and can take over 30 s at a slow shutter. Meanwhile no l
 frame comes, but the stream stays open, and the status still answers at once and says that
 a capture runs. Other commands wait as usual. On Ctrl-C coinbench lets a photo that runs
 finish and saves it before it closes the camera, for up to 2 minutes.
+
+A camera can refuse a change because it is still doing something else. The driver then sends
+it again after 100 ms, up to 5 times in all. The camera may have made the change all the
+same, so this is only for changes that can be sent twice: the exposure, the image format, the
+aspect ratio, where photos go and the magnification. Photos and reads are never repeated, and
+a step that moves something a bit further must not be either. If the camera refuses to stop
+live view while coinbench runs, the session asks again every 500 ms.
+
+Closing a camera can leave its mirror up. So each time live view stops, the driver checks
+that the camera reports it as off. What libgphoto2 says about its own setting isn't enough,
+because that changes as soon as the camera accepts the stop.
+
+- When nobody watches any more, the session stops live view again every 500 ms until the
+  camera has reported it, up to 5 times. After that it waits for the camera to be closed, as a
+  camera may have nothing to report when live view is off already. The page shows no error,
+  and one that opens meanwhile gets live view at once.
+  The driver only listens for the report during a try. So if something else reads from the
+  camera between two tries, a late report can be lost, and closing then warns without need.
+  If the camera stops answering after it accepted the stop, the session doesn't ask again and
+  the page shows the reason.
+- When the camera is closed with live view on, or without that report, the driver stops live
+  view again until it comes, for about 2 s at most. Then the camera is closed in every case.
+  Without the report coinbench says on the terminal that live view may still be on, asks you
+  to switch the camera off and on, and exits with status 1.
+- If live view never came on, for example because the first frame failed, one stop is enough.
+
+libgphoto2 gives the report only in its debug log. If the log didn't show the setting while
+connecting, the driver goes by the camera's answer to the stop.
 
 A browser doesn't tell the page that a stream has ended. So the page gives each stream
 an id and asks with the status whether it is still open. If not, it starts a new one,
@@ -544,7 +576,7 @@ otherwise.
 `{"file": "123-obverse.cr2", "folder": "/home/me/photos"}`, and `"af": true` when the lens
 was on AF. It checks everything it can before the photo. A bad id or side is 400. Another
 capture that runs is 409 at once, with `"running": "capture"` in the answer. No camera, or
-a camera that stays busy for 3 s, is 503. A folder that can't be made or written is 500. A
+a camera that stays busy for 3 s or isn't ready, is 503. A folder that can't be made or written is 500. A
 photo that is there already is 409 with `"exists": "123-obverse.cr2"` in the answer, and
 `replace` replaces it. The mode dial off M is 409. If the photo fails it's 500 with the
 driver's reason, and if it was taken but not saved, 500 with
@@ -559,7 +591,9 @@ the camera reports, whatever is in them. `GET /api/settings` returns each value 
 choices. `PUT /api/settings` takes one change, such as
 `{"setting": "shutter", "value": "1/60"}`. A setting or a value that the camera doesn't have
 returns 400, and the mode dial off M returns 409. Without a camera it's 503, also when the
-camera is busy with something else for more than 3 s. The shutter's part of
+camera is busy with something else for more than 3 s. If the camera still isn't ready after
+the driver's tries, it's 503 too, with a reason that says to try again, and the page keeps
+its controls. The shutter's part of
 `GET /api/settings` also has `slow`, the choices that are slower than 1 s, such as
 `"slow": ["30", "25"]`. It's left out when there are none, and a name that doesn't read as a
 time is never in it.
@@ -586,7 +620,7 @@ part is in fractions of the frame. `PUT /api/magnification` takes
 `{"zoom": 5, "x": 0.5, "y": 0.5}`, the place for the middle, and returns the same as `GET`.
 A magnification that the camera doesn't have and a missing field return 400. Above 1x, a
 place outside the frame returns 400, and with live view off it's 409. Without a camera or
-with a busy one it's 503. If the camera refuses, it's 500 with the driver's reason. A
+with one that is busy or not ready it's 503. If the camera refuses, it's 500 with the driver's reason. A
 camera that coinbench can't magnify answers 400 with the reason.
 
 The page works in fractions of the frame and knows no sensor size. It reads the view once
