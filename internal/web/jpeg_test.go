@@ -17,6 +17,7 @@ import (
 	"github.com/jlegate/coinbench/internal/calibrate"
 	"github.com/jlegate/coinbench/internal/profile"
 	"github.com/jlegate/coinbench/internal/raw/rawtest"
+	"github.com/jlegate/coinbench/internal/record"
 )
 
 // testPhoto is a dark coin on a background of these levels.
@@ -212,6 +213,19 @@ func startWithProfile(t *testing.T, photo rawtest.Photo) (*testServer, *photoCam
 	return ts, cam
 }
 
+// wantRecord checks the record of the photo base, which was not adjusted.
+func wantRecord(t *testing.T, dir, base string, p profile.Profile) {
+	t.Helper()
+	got, err := record.Load(dir, base)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	if want := (record.Record{Profile: p}); got != want {
+		t.Errorf("the record of %s is %+v, want %+v", base, got, want)
+	}
+}
+
 func TestCaptureWithProfile(t *testing.T) {
 	ts, cam := startWithProfile(t, testPhoto(0.3, 0.4, 0.2))
 	a := ts.capture(t, captureWith("1", "macro", false))
@@ -221,12 +235,26 @@ func TestCaptureWithProfile(t *testing.T) {
 	if a.ExposureError == nil || math.Abs(*a.ExposureError) > 0.001 {
 		t.Errorf("got %s, want an exposure error near 0", a.body)
 	}
-	if a.Large || a.Clipped || a.JPEGError != "" || a.WhiteBalance != "" {
+	if a.Large || a.Clipped || a.JPEGError != "" || a.WhiteBalance != "" || strings.Contains(a.body, "recordError") {
 		t.Errorf("got %s, want no warning and no white balance", a.body)
 	}
-	wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg")
+	wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg", "1-obverse.json")
+	wantRecord(t, ts.dir, "1-obverse", testProfile())
 	wantFile(t, filepath.Join(ts.dir, "1-obverse.dng"), string(cam.data))
 	wantJPEGFile(t, filepath.Join(ts.dir, "1-obverse.jpg"), 0.8, 0.8, 0.8)
+}
+
+func TestRecordIsACopyOfTheProfile(t *testing.T) {
+	ts, _ := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
+	ts.capture(t, captureWith("1", "macro", false))
+	changed := testProfile()
+	changed.JPEGLevel = 0.7
+	ts.saveProfile(t, changed)
+	wantRecord(t, ts.dir, "1-obverse", testProfile())
+
+	ts.capture(t, captureWith("2", "macro", false))
+	wantRecord(t, ts.dir, "2-obverse", changed)
+	wantRecord(t, ts.dir, "1-obverse", testProfile())
 }
 
 func TestAnswerSendsAZeroError(t *testing.T) {
@@ -383,9 +411,10 @@ func TestCaptureJPEGFails(t *testing.T) {
 		})
 		const want = "there already is a 1-obverse.jpg"
 		a := ts.capture(t, captureWith("1", "macro", false))
-		if a.code != http.StatusCreated || a.JPEGError != want || a.JPEG != "" || a.ExposureError == nil {
+		if a.code != http.StatusCreated || a.JPEGError != want || a.JPEG != "" || a.ExposureError == nil || a.RecordError != "" {
 			t.Errorf("got %d %s, want 201, %q and the exposure error", a.code, a.body, want)
 		}
+		wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg", "2-obverse.jpg")
 		wantFile(t, filepath.Join(ts.dir, "1-obverse.jpg"), "other")
 		wantFile(t, filepath.Join(ts.dir, "1-obverse.dng"), string(cam.data))
 
@@ -400,6 +429,139 @@ func TestCaptureJPEGFails(t *testing.T) {
 	})
 }
 
+func TestReplaceWithoutANewJPEG(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		ext  string
+	}{
+		{"not a RAW file", "dng"},
+		{"a JPEG", "jpg"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, cam := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
+			ts.capture(t, captureWith("1", "macro", false))
+			wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg", "1-obverse.json")
+			if err := os.Remove(filepath.Join(ts.dir, "1-obverse.dng")); err != nil {
+				t.Fatal(err)
+			}
+
+			cam.setPhoto(func() {
+				cam.data = nil
+				cam.ext = tt.ext
+			})
+			a := ts.capture(t, captureWith("1", "macro", true))
+			if a.code != http.StatusCreated || a.JPEG != "" || a.JPEGError == "" || a.RecordError != "" {
+				t.Errorf("got %d %s, want 201 and why there is no JPEG", a.code, a.body)
+			}
+			wantFiles(t, ts.dir, "1-obverse."+tt.ext)
+			wantFile(t, filepath.Join(ts.dir, "1-obverse."+tt.ext), "photo 2")
+		})
+	}
+}
+
+// Something that can't be removed, such as a folder, under the record's name.
+func TestReplaceWithoutRemovingTheRecord(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		make func(path string) error
+		mode os.FileMode
+	}{
+		{"a folder", func(path string) error { return os.Mkdir(path, 0o755) }, os.ModeDir},
+		{"a link", func(path string) error { return os.Symlink("elsewhere", path) }, os.ModeSymlink},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, cam := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
+			if a := ts.capture(t, captureWith("1", "", false)); a.JPEG == "" {
+				t.Fatalf("got %d %s, want a JPEG", a.code, a.body)
+			}
+			path := filepath.Join(ts.dir, "1-obverse.json")
+			if err := tt.make(path); err != nil {
+				t.Fatal(err)
+			}
+			data := testPhoto(0.3, 0.3, 0.3).DNG()
+			cam.setPhoto(func() { cam.data = data })
+
+			a := ts.capture(t, captureWith("1", "macro", true))
+			want := "the old 1-obverse.json could not be removed: it is not a regular file"
+			if a.code != http.StatusCreated || a.JPEGError != want || a.JPEG != "" || a.RecordError != "" {
+				t.Errorf("got %d %s, want 201 and %q", a.code, a.body, want)
+			}
+			wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.json")
+			wantFile(t, filepath.Join(ts.dir, "1-obverse.dng"), string(data))
+			info, err := os.Lstat(path)
+			if err != nil || info.Mode().Type() != tt.mode {
+				t.Errorf("%s is now %v, %v", path, info, err)
+			}
+
+			// The message names the record when neither can be removed.
+			if err := os.Mkdir(filepath.Join(ts.dir, "1-obverse.jpg"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if a := ts.capture(t, captureWith("1", "macro", true)); a.JPEGError != want {
+				t.Errorf("with a folder for the JPEG too: got %s, want %q", a.body, want)
+			}
+		})
+	}
+}
+
+// The record's name is taken during the photo.
+func TestCaptureRecordFails(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		make  func(path string) error
+		check func(t *testing.T, path string)
+	}{
+		{
+			"a file",
+			func(path string) error { return os.WriteFile(path, []byte("other"), 0o644) },
+			func(t *testing.T, path string) { wantFile(t, path, "other") },
+		},
+		{
+			"a folder",
+			func(path string) error { return os.Mkdir(path, 0o755) },
+			func(t *testing.T, path string) { wantFiles(t, path) },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, cam := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
+			path := filepath.Join(ts.dir, "1-obverse.json")
+			cam.setPhoto(func() {
+				cam.during = func() {
+					if err := tt.make(path); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			a := ts.capture(t, captureWith("1", "macro", false))
+			want := "there already is a 1-obverse.json"
+			if a.code != http.StatusCreated || a.JPEG != "1-obverse.jpg" || a.JPEGError != "" || a.RecordError != want {
+				t.Errorf("got %d %s, want 201, a JPEG and %q", a.code, a.body, want)
+			}
+			wantFile(t, filepath.Join(ts.dir, "1-obverse.dng"), string(cam.data))
+			wantJPEGFile(t, filepath.Join(ts.dir, "1-obverse.jpg"), 0.8, 0.8, 0.8)
+			tt.check(t, path)
+		})
+	}
+}
+
+func TestReplaceALoneRecord(t *testing.T) {
+	ts, cam := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
+	if err := os.MkdirAll(ts.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ts.dir, "1-obverse.json"), []byte("other"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if a := ts.capture(t, captureOf("1", "obverse", false)); a.code != http.StatusConflict || a.Exists != "1-obverse.json" {
+		t.Errorf("without replace: got %d %s, want 409 with exists", a.code, a.body)
+	}
+	cam.wantPhotos(t, 0)
+	if a := ts.capture(t, captureOf("1", "obverse", true)); a.JPEG == "" {
+		t.Errorf("with replace: got %d %s, want a JPEG", a.code, a.body)
+	}
+	wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg")
+}
+
 func TestReplaceAndTheOldJPEG(t *testing.T) {
 	ts, cam := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
 	path := filepath.Join(ts.dir, "1-obverse.jpg")
@@ -407,23 +569,35 @@ func TestReplaceAndTheOldJPEG(t *testing.T) {
 		t.Fatalf("got %d %s, want a JPEG", a.code, a.body)
 	}
 	wantJPEGFile(t, path, 0.8, 0.8, 0.8)
+	wantRecord(t, ts.dir, "1-obverse", testProfile())
 
 	if a := ts.capture(t, captureWith("1", "", true)); a.JPEG == "" || a.WhiteBalance != "camera" {
 		t.Errorf("without a profile: got %d %s, want a plain JPEG", a.code, a.body)
 	}
 	wantJPEGFile(t, path, 0.648, 0.648, 0.648)
+	wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg")
 
 	if a := ts.capture(t, captureWith("1", "macro", true)); a.JPEG == "" {
 		t.Errorf("with the profile: got %d %s, want a JPEG", a.code, a.body)
 	}
 	wantJPEGFile(t, path, 0.8, 0.8, 0.8)
 
+	other := testProfile()
+	other.Name = "tube"
+	other.JPEGLevel = 0.7
+	ts.saveProfile(t, other)
+	if a := ts.capture(t, captureWith("1", "tube", true)); a.JPEG == "" || a.RecordError != "" {
+		t.Errorf("with another profile: got %d %s, want a JPEG and a record", a.code, a.body)
+	}
+	wantJPEGFile(t, path, 0.7, 0.7, 0.7)
+	wantRecord(t, ts.dir, "1-obverse", other)
+
 	cam.setPhoto(func() { cam.data = testPhoto(1, 1, 1).DNG() })
 	if a := ts.capture(t, captureWith("1", "macro", true)); a.code != http.StatusCreated || !a.Clipped {
 		t.Errorf("clipped: got %d %s, want 201 and clipped", a.code, a.body)
 	}
 	wantFiles(t, ts.dir, "1-obverse.dng")
-	cam.wantPhotos(t, 4)
+	cam.wantPhotos(t, 5)
 
 	// Only an old JPEG there.
 	if err := os.Rename(filepath.Join(ts.dir, "1-obverse.dng"), path); err != nil {
@@ -432,12 +606,13 @@ func TestReplaceAndTheOldJPEG(t *testing.T) {
 	if a := ts.capture(t, captureWith("1", "macro", false)); a.code != http.StatusConflict || a.Exists != "1-obverse.jpg" {
 		t.Errorf("without replace: got %d %s, want 409 with exists", a.code, a.body)
 	}
-	cam.wantPhotos(t, 4)
+	cam.wantPhotos(t, 5)
 }
 
-// A camera that is set to JPEG only. Some folders ignore case.
+// A camera that is set to JPEG only, or that names its file like a record. Some
+// folders ignore case.
 func TestCaptureOfAJPEG(t *testing.T) {
-	for _, ext := range []string{"jpg", "JPG"} {
+	for _, ext := range []string{"jpg", "JPG", "json", "JSON"} {
 		t.Run(ext, func(t *testing.T) {
 			ts, cam := startWithProfile(t, testPhoto(0.4, 0.4, 0.4))
 			cam.setPhoto(func() {

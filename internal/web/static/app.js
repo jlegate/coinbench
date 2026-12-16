@@ -359,7 +359,7 @@ async function capture(request) {
 
 // savedLines returns the note's lines for a photo that was saved, with or
 // without a JPEG.
-function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpegError, whiteBalance, profile }) {
+function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpegError, recordError, whiteBalance, profile }) {
   const lines = [`Saved ${jpeg ? `${file} and ${jpeg}` : file} in ${folder}`];
   if (af) {
     lines.push("Warning: the lens is on AF, so the camera may have refocused. Set it to MF.");
@@ -377,6 +377,9 @@ function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpe
   }
   if (whiteBalance === "none") {
     lines.push("Warning: the camera's white balance could not be read, so the colors are the sensor's.");
+  }
+  if (recordError) {
+    lines.push(`No photo record: ${recordError}`);
   }
   return lines;
 }

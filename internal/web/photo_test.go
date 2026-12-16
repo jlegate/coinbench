@@ -1253,6 +1253,15 @@ func TestNoteForAJPEG(t *testing.T) {
 			ExposureError: &dark,
 			Large:         true,
 		}, []string{"Saved 1.dng and 1.jpg in /coins", af, background + "0.50 stop too dark", large}},
+		{"no photo record", captureResponse{
+			File:          "1.dng",
+			Folder:        "/coins",
+			Profile:       "macro",
+			JPEG:          "1.jpg",
+			ExposureError: &dark,
+			Large:         true,
+			RecordError:   "there already is a 1.json",
+		}, []string{"Saved 1.dng and 1.jpg in /coins", background + "0.50 stop too dark", large, "No photo record: there already is a 1.json"}},
 	} {
 		got := unquote(t, p.js("savedLines("+mustJSON(t, tt.answer)+`).join("\n")`))
 		if want := strings.Join(tt.want, "\n"); got != want {

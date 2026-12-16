@@ -130,6 +130,7 @@ type answer struct {
 	Large         bool     `json:"large"`
 	Clipped       bool     `json:"clipped"`
 	JPEGError     string   `json:"jpegError"`
+	RecordError   string   `json:"recordError"`
 }
 
 func decodeAnswer(t *testing.T, code int, body string) answer {
@@ -395,7 +396,12 @@ func TestCaptureExisting(t *testing.T) {
 	}
 	wantExists(ts.capture(t, captureOf("123", "obverse", false)), "123-obverse.jpg")
 	cam.wantPhotos(t, 1)
-	if err := os.Remove(filepath.Join(ts.dir, "123-obverse.jpg")); err != nil {
+	if err := os.Rename(filepath.Join(ts.dir, "123-obverse.jpg"), filepath.Join(ts.dir, "123-obverse.json")); err != nil {
+		t.Fatal(err)
+	}
+	wantExists(ts.capture(t, captureOf("123", "obverse", false)), "123-obverse.json")
+	cam.wantPhotos(t, 1)
+	if err := os.Remove(filepath.Join(ts.dir, "123-obverse.json")); err != nil {
 		t.Fatal(err)
 	}
 

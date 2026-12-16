@@ -36,7 +36,7 @@ planned.
 | RAW file | The camera's own file, such as a CR2 |
 | Clipped | Too bright to measure, because the sensor reached its limit |
 | Stop | A doubling or halving of brightness |
-| Photo record | A small file beside each RAW file with the settings used to correct it |
+| Photo record | A small file beside each corrected JPEG with the settings used to make it |
 | The page | The coinbench web page in your browser |
 
 ## Before you start
@@ -502,19 +502,22 @@ When you press capture, coinbench:
 2. Takes the photo and downloads the RAW file.
 3. Saves the RAW file.
 4. Measures the sampling region, then corrects and renders the photo.
-5. Saves the JPEG and the photo record next to the RAW file.
+5. Saves the JPEG next to the RAW file, and with a profile the photo record too.
 
 If anything fails after step 3, coinbench keeps the RAW file and says why there is no JPEG.
-The photo record in step 5 is still planned.
+Without a JPEG there is no photo record either. If only the photo record can't be saved,
+coinbench keeps the JPEG too, and the page says why there is no record.
 
-Without a profile, the JPEG is plain: coinbench measures and corrects nothing. The white
-balance is the one that the camera stored in the RAW file, and every plain JPEG is made 0.7
-stop brighter, about as bright as the camera's own. That costs the detail in the brightest
-parts, which a profile or the RAW file keeps. If the file has no white balance that can be
-used, the colors are the sensor's, and the page warns.
+Without a profile, the JPEG is plain: coinbench measures and corrects nothing, and there is
+no photo record. The white balance is the one that the camera stored in the RAW file, and
+every plain JPEG is made 0.7 stop brighter, about as bright as the camera's own. That costs
+the detail in the brightest parts, which a profile or the RAW file keeps. If the file has no
+white balance that can be used, the colors are the sensor's, and the page warns.
 
-When a photo replaces another, coinbench removes the old JPEG before it makes the new one.
-So a JPEG never shows another photo than the RAW file beside it, even if the new JPEG fails.
+When a photo replaces another, coinbench removes the old photo record and the old JPEG
+before it makes the new ones. So they never belong to another photo than the RAW file beside
+them, even if the new JPEG fails. If one of the two can't be removed, such as a folder of
+that name, there is no new JPEG, and the page says why.
 
 coinbench names the files `<id>-obverse` and `<id>-reverse`, ending in the camera's own,
 such as `.cr2`, and in `.jpg`. They go to the folder that `-out` names, by default `photos`
@@ -540,13 +543,15 @@ photo:
 ```json
 {
   "profile": {"name": "20mm tube, infinity", "target": 0.40, "jpegLevel": 0.80},
-  "adjust": -1
+  "adjust": 0
 }
 ```
 
-The real record has every profile field. It's a copy, so calibrating or editing the
-profile later doesn't change old photos. Without the adjustment, coinbench would treat a
-photo that was made darker on purpose as a mistake and correct it.
+The real record has every profile field. It's a copy, so calibrating or editing the profile
+later doesn't change old photos. Its `iso`, `aperture` and `shutter` are the profile's too.
+The photo's own can differ, and are in the RAW file. The adjustment is 0 until the page has
+a control for it. Without the adjustment, coinbench would treat a photo that was made darker
+on purpose as a mistake and correct it.
 
 To make a JPEG:
 
@@ -607,7 +612,8 @@ failed, with 201 and
 
 Without a profile it has `whiteBalance`: `camera`, or `none` when the RAW file has none that
 can be used. If there is no JPEG, the answer is still 201, since the photo is saved, without
-`jpeg` and with the reason in `jpegError`.
+`jpeg` and with the reason in `jpegError`. If there is a corrected JPEG but its photo record
+could not be saved, the reason is in `recordError`.
 
 It checks everything it can before the photo. A bad id or side is 400, and so is a profile
 that doesn't exist, is broken, or has no target or sampling region yet. A profile's file
