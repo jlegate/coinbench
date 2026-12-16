@@ -30,10 +30,18 @@
   <fieldset id="magnify" hidden>
     <legend>Magnification</legend>
     <!-- The script makes a button for each magnification. -->
-    <span id="levels"></span>
+    <!-- A fieldset of its own, as a photo disables these and not the rest of the box. -->
+    <fieldset id="levels" role="presentation"></fieldset>
     <span id="magnify-hint">Click on the picture to magnify that spot, and again to move there.</span>
     <p id="cant-magnify" hidden>coinbench can't magnify live view on this camera.</p>
     <p id="magnify-note" role="status"></p>
+    <p id="sharpness" hidden>
+      <span id="sharpness-text"></span>
+      <button id="reset-best" type="button" aria-label="Reset best sharpness">Reset best</button>
+      <label><input id="read-aloud" type="checkbox"> Read sharpness aloud</label>
+    </p>
+    <!-- Out of sight. Gets the line's text while the checkbox is ticked. -->
+    <p id="sharpness-note" role="status"></p>
   </fieldset>
   <form id="photo-form">
     <fieldset id="photo" hidden>

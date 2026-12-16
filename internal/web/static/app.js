@@ -243,7 +243,8 @@ function showBusy() {
   const ended = busy && !now;
   busy = now;
   exposure.disabled = unreadable || busy;
-  magnify.disabled = busy;
+  // Not the whole box: the sharpness line's controls ask the camera nothing.
+  levels.disabled = busy;
   takeButton.disabled = busy;
   // Another page's photo leaves the question, which waits for it.
   for (const button of question.querySelectorAll("button")) {
@@ -251,6 +252,8 @@ function showBusy() {
   }
   frame.classList.toggle("busy", busy);
   if (ended) {
+    // The first frame after a photo can be of the whole view.
+    settleUntil = Date.now() + sharpnessSettle;
     giveFocusBack();
   }
 }
@@ -517,7 +520,7 @@ frame.addEventListener("click", (event) => {
   if (event.detail > 1) {
     return;
   }
-  if (magnify.hidden || magnify.disabled || view.choices.length < 2) {
+  if (magnify.hidden || levels.disabled || view.choices.length < 2) {
     return;
   }
   const box = frame.getBoundingClientRect();
@@ -554,6 +557,203 @@ document.getElementById("keep").addEventListener("click", () => {
 for (const type of ["pointerdown", "pointermove", "keydown", "wheel", "change", "click"]) {
   addEventListener(type, noteInput);
 }
+
+// The sharpness of live view. The server scores the newest frame of the
+// page's stream. The page shows the mean of the last few new frames, and the
+// highest such mean as the best. The best starts over whenever the picture
+// stops being comparable, which the key of each round tells.
+const sharpnessPace = 333;
+// After this many answers in a row for a frame that was counted, the line says
+// "not read".
+const sharpnessRepeats = 3;
+const sharpnessWindow = 3;
+// After a change of view, part or exposure, or a photo, the camera can still send the old view.
+const sharpnessSettle = 1000;
+// The least time between two readings aloud.
+const readAloudGap = 3000;
+const sharpnessLine = document.getElementById("sharpness");
+const sharpnessText = document.getElementById("sharpness-text");
+const readAloud = document.getElementById("read-aloud");
+const sharpnessNote = document.getElementById("sharpness-note");
+let sharpnessStream;
+let sharpnessKey;
+let scores = [];
+let best;
+// The frame of the last answer that counted, and the answers for it since.
+let lastFrame;
+let repeats = 0;
+let settleUntil = 0;
+// What the note last said and when, since it was last emptied.
+let said;
+
+function startOver() {
+  scores = [];
+  best = undefined;
+  lastFrame = undefined;
+  repeats = 0;
+}
+
+// scoredPart returns the part of the camera's frame that the picture shows,
+// for the request. Empty for the whole frame.
+function scoredPart() {
+  if (!enlarged) {
+    return "";
+  }
+  const { part } = view;
+  const shown = shownPart();
+  const share = (value) => Math.round(value * 10000) / 10000;
+  return `&x=${share((shown.x - part.x) / part.w)}&y=${share((shown.y - part.y) / part.h)}` +
+    `&w=${share(shown.w / part.w)}&h=${share(shown.h / part.h)}`;
+}
+
+// What the score depends on. Undefined while the page asks nothing.
+function sharpnessKeyNow() {
+  if (live.hidden || stream === "" || !view) {
+    return undefined;
+  }
+  // What the camera has, not what the dropdowns show.
+  const values = settings ? [settings.iso.value, settings.shutter.value, settings.aperture.value] : [];
+  return JSON.stringify([stream, view.zoom, view.part, scoredPart(), values]);
+}
+
+// reading returns the number that the line shows. Undefined without scores.
+function reading() {
+  return scores.length > 0 ? scores.reduce((sum, n) => sum + n) / scores.length : undefined;
+}
+
+function showSharpness() {
+  // From 9.95 on one decimal would round to 10.0.
+  const number = (n) => n.toFixed(n < 9.95 ? 1 : 0);
+  const now = reading();
+  let text = now === undefined ? "Sharpness not read" : `Sharpness ${number(now)}`;
+  if (best !== undefined) {
+    text += `, best ${number(best)}`;
+  }
+  if (sharpnessText.textContent !== text) {
+    sharpnessText.textContent = text;
+  }
+  sharpnessLine.hidden = false;
+}
+
+async function sharpnessRound(now) {
+  const key = sharpnessKeyNow();
+  if (key === undefined) {
+    sharpnessLine.hidden = true;
+    return;
+  }
+  if (key !== sharpnessKey) {
+    sharpnessKey = key;
+    startOver();
+    // A new stream has no frame from before. Until it has one it says 404.
+    if (stream !== sharpnessStream) {
+      sharpnessStream = stream;
+      sharpnessLine.hidden = true;
+    } else {
+      settleUntil = now + sharpnessSettle;
+      if (!sharpnessLine.hidden) {
+        showSharpness();
+      }
+    }
+  }
+  let response;
+  let body;
+  try {
+    response = await fetch(`/api/sharpness?stream=${stream}${scoredPart()}`);
+    body = response.status === 404 ? undefined : await response.json();
+  } catch {
+    // A failed request, or a body that is not JSON.
+  }
+  // From before a change, or no frame yet: nothing changes.
+  if (sharpnessKeyNow() !== key || response?.status === 404) {
+    return;
+  }
+  const good = response?.ok && Number.isFinite(body?.sharpness) && body.sharpness >= 0 &&
+    Number.isInteger(body.frame) && body.frame >= 1;
+  if (now < settleUntil) {
+    // It can be of the old view, so it must not count later either.
+    if (good) {
+      lastFrame = body.frame;
+    }
+    return;
+  }
+  if (!good) {
+    scores = [];
+    // A request that failed has no answer, and a hidden line waits for one.
+    if (response || !sharpnessLine.hidden) {
+      showSharpness();
+    }
+    return;
+  }
+  // During a photo no frame counts: the page learns of its end after the first
+  // frame that follows it.
+  if (busy || body.frame === lastFrame) {
+    repeats++;
+    // A stalled stream never shows as a live number.
+    if (repeats >= sharpnessRepeats) {
+      scores = [];
+      showSharpness();
+    }
+    return;
+  }
+  lastFrame = body.frame;
+  repeats = 0;
+  scores = [...scores, body.sharpness].slice(-sharpnessWindow);
+  if (scores.length === sharpnessWindow) {
+    best = Math.max(best ?? 0, reading());
+  }
+  showSharpness();
+}
+
+// moved says whether a number differs from the one last read aloud by a step
+// of its last digit. A steady number on a rounding edge doesn't.
+function moved(from, to) {
+  if (from === undefined || to === undefined) {
+    return from !== to;
+  }
+  return Math.abs(to - from) >= (to < 9.95 ? 0.1 : 1);
+}
+
+// The note is read aloud each time it is written.
+function readSharpnessAloud(now) {
+  if (!readAloud.checked || sharpnessLine.hidden) {
+    if (sharpnessNote.textContent !== "") {
+      sharpnessNote.textContent = "";
+    }
+    said = undefined;
+    return;
+  }
+  // Quiet during a photo. "Not read" in the settle time would only hold the
+  // new number back.
+  if (busy || now < settleUntil) {
+    return;
+  }
+  const number = reading();
+  if (said && (now - said.at < readAloudGap || !(moved(said.number, number) || moved(said.best, best)))) {
+    return;
+  }
+  sharpnessNote.textContent = sharpnessText.textContent;
+  said = { at: now, number, best };
+}
+
+// It sets its next timer after the answer, so requests never pile up.
+async function measure() {
+  const now = Date.now();
+  try {
+    await sharpnessRound(now);
+    readSharpnessAloud(now);
+  } finally {
+    setTimeout(measure, sharpnessPace);
+  }
+}
+
+document.getElementById("reset-best").addEventListener("click", () => {
+  best = undefined;
+  if (!sharpnessLine.hidden) {
+    showSharpness();
+  }
+});
+
+measure();
 
 // Only the button ends a pause. If input did, a mouse crossing the window would.
 document.getElementById("start").addEventListener("click", () => {

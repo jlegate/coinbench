@@ -3,8 +3,8 @@
 Consistent, color-accurate coin photos from a copy stand and a DSLR.
 
 > **Status:** early. So far it shows the camera's live view in a browser, magnifies
-> it, sets the exposure and takes RAW photos, see [Running it](#running-it). Everything
-> else on this page is still planned.
+> it, shows how sharp it is, sets the exposure and takes RAW photos, see
+> [Running it](#running-it). Everything else on this page is still planned.
 
 Photographing one coin well is hard. Photographing hundreds so that they all
 match is harder: the light drifts, white balance wanders, and every shiny or
@@ -70,6 +70,10 @@ of that needs the mode dial on M, and the page says so when it isn't.
 
 Click on the picture to magnify that spot, and click again to move there. The buttons above
 the picture go back to the whole frame, or magnify further.
+
+To focus, magnify, then move the camera or turn the lens until the sharpness number under
+the buttons stops rising and is back at its best. Press `Reset best` after you change the
+coin. Tick `Read sharpness aloud` to have a screen reader read the number every few seconds.
 
 To take a photo, type the coin's id in the box "Photo", choose the side and press
 `Take photo`, or Enter in the id field. The RAW file is saved as `<id>-obverse` or

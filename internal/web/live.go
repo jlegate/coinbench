@@ -25,10 +25,13 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer viewer.Close()
-	if id := r.URL.Query().Get("id"); id != "" {
+	id := r.URL.Query().Get("id")
+	if id != "" {
+		// Then the stream's newest frame, for sharpness().
 		s.streams.Store(id, nil)
 		defer s.streams.Delete(id)
 	}
+	count := 0
 
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+boundary)
 	w.Header().Set("Cache-Control", "no-store")
@@ -47,6 +50,14 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		case frame, ok := <-viewer.Frames():
 			if !ok {
 				return
+			}
+			// Before the write, which can block for frameWriteTimeout.
+			count++
+			if id != "" {
+				s.streams.Store(id, newestFrame{
+					frame: frame,
+					count: count,
+				})
 			}
 			rc.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
 			fmt.Fprintf(w, "Content-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame))

@@ -190,8 +190,9 @@ func openPageWith(t *testing.T, ts *testServer, script string) *page {
 	if opened.Error != "" {
 		t.Fatalf("Chrome can't open %s: %s", url, opened.Error)
 	}
+	// update() and measure() have each set their timer.
 	waitFor(t, "the page to load", func() bool {
-		return p.js(`document.readyState == "complete" && timers.size > 0`) == "true"
+		return p.js(`document.readyState == "complete" && timers.size == 2`) == "true"
 	})
 	return p
 }
