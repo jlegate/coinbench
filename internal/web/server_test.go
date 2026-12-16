@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/profile"
 	"github.com/jlegate/coinbench/internal/session"
 )
 
@@ -22,13 +23,14 @@ import (
 const clientTimeout = 4 * time.Second
 
 type testServer struct {
-	session *session.Session
-	server  *Server
-	dir     string // where photos go
-	port    int
-	client  *http.Client
-	stop    context.CancelFunc
-	done    chan error
+	session  *session.Session
+	server   *Server
+	dir      string // where photos go
+	profiles profile.Store
+	port     int
+	client   *http.Client
+	stop     context.CancelFunc
+	done     chan error
 }
 
 func openFails() (camera.Camera, error) {
@@ -110,14 +112,17 @@ func startServerGrace(t *testing.T, port int, dir string, open func() (camera.Ca
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	// Not there until a profile is saved.
+	profiles := profile.Store{Dir: filepath.Join(t.TempDir(), "profiles")}
 	ts := &testServer{
-		session: sess,
-		server:  New(sess, dir),
-		dir:     dir,
-		port:    ln.Addr().(*net.TCPAddr).Port,
-		client:  &http.Client{Transport: &http.Transport{}, Timeout: clientTimeout},
-		stop:    cancel,
-		done:    make(chan error, 1),
+		session:  sess,
+		server:   New(sess, dir, profiles, nil),
+		dir:      dir,
+		profiles: profiles,
+		port:     ln.Addr().(*net.TCPAddr).Port,
+		client:   &http.Client{Transport: &http.Transport{}, Timeout: clientTimeout},
+		stop:     cancel,
+		done:     make(chan error, 1),
 	}
 	go func() {
 		ts.done <- ts.server.Serve(ctx, ln, jobGrace)
@@ -379,7 +384,7 @@ func TestStopBeforeStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := New(sess, t.TempDir()).Serve(ctx, ln, time.Minute); err != nil {
+		if err := New(sess, t.TempDir(), profile.Store{}, nil).Serve(ctx, ln, time.Minute); err != nil {
 			t.Fatalf("Serve: %v", err)
 		}
 		conn, err := net.Dial("tcp", ln.Addr().String())
@@ -399,7 +404,7 @@ func TestServeFails(t *testing.T) {
 	sess := newSession(t, openFails)
 	ctx, cancel := context.WithTimeout(t.Context(), clientTimeout)
 	defer cancel()
-	if err := New(sess, t.TempDir()).Serve(ctx, ln, time.Minute); err == nil {
+	if err := New(sess, t.TempDir(), profile.Store{}, nil).Serve(ctx, ln, time.Minute); err == nil {
 		t.Error("Serve on a closed listener returned no error")
 	}
 }
@@ -417,7 +422,7 @@ func TestServeWaitsForAJob(t *testing.T) {
 		{"never ends", 0, jobGrace},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			server := New(newSession(t, openFails), t.TempDir())
+			server := New(newSession(t, openFails), t.TempDir(), profile.Store{}, nil)
 			ln, err := Listen(0)
 			if err != nil {
 				t.Fatal(err)

@@ -60,6 +60,10 @@ type Image struct {
 	filters uint32
 	white   int
 	blacks  [4]int // by color()
+
+	// The camera's white balance as multipliers of red, green and blue. Only
+	// their ratios mean something.
+	balance [3]float64
 }
 
 // Decode reads a RAW file. LibRaw doesn't notice all damage, so a damaged file can
@@ -104,6 +108,9 @@ func Decode(data []byte) (*Image, error) {
 	for c := range m.blacks {
 		m.blacks[c] = int(lr.color.black + lr.color.cblack[c])
 	}
+	for c := range m.balance {
+		m.balance[c] = float64(lr.color.cam_mul[c])
+	}
 	if m.white <= slices.Max(m.blacks[:]) {
 		m.Close()
 		return nil, errors.New("raw: the white level is not above the black level")
@@ -119,6 +126,18 @@ func (m *Image) Close() {
 	C.libraw_close(m.lr)
 	m.lr = nil
 	m.pix = nil
+}
+
+// WhiteBalance returns the white balance that the camera stored in the file, as
+// multipliers for JPEG(). It is not ok if the file has none that JPEG() takes.
+func (m *Image) WhiteBalance() (red, blue float64, ok bool) {
+	green := m.balance[1]
+	red, blue = m.balance[0]/green, m.balance[2]/green
+	// Written so that NaN and infinity fail.
+	if !(green > 0 && red >= 0.01 && red <= 100 && blue >= 0.01 && blue <= 100) {
+		return 0, 0, false
+	}
+	return red, blue, true
 }
 
 // value returns the sensor value at x, y in the frame.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jlegate/coinbench/internal/camera"
 	"github.com/jlegate/coinbench/internal/camera/gphoto"
+	"github.com/jlegate/coinbench/internal/profile"
 	"github.com/jlegate/coinbench/internal/session"
 	"github.com/jlegate/coinbench/internal/web"
 )
@@ -73,8 +74,13 @@ func run(args []string, open func() (camera.Camera, error)) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	fmt.Fprintf(os.Stderr, "coinbench is at http://%s/\n", ln.Addr())
+	profiles, err := profile.DefaultDir()
+	if err != nil {
+		err = fmt.Errorf("profiles can't be used: %w", err)
+		fmt.Fprintln(os.Stderr, "coinbench:", err)
+	}
 	sess := session.New(open)
-	server := web.New(sess, folder)
+	server := web.New(sess, folder, profile.Store{Dir: profiles}, err)
 
 	// Serve() can take a few seconds to return after Ctrl-C, or up to
 	// jobGrace during a photo.

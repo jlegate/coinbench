@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/profile"
 )
 
 // A test runs the command as a child process: this test binary, started again
@@ -571,6 +572,77 @@ func TestOut(t *testing.T) {
 	})
 }
 
+func wantAnswer(t *testing.T, url, body string, wantCode int, want string) {
+	t.Helper()
+	code, answer, err := post(url, "api/captures", "POST", body)
+	if err != nil || code != wantCode || answer != want {
+		t.Errorf("%s: got %d %s, %v, want %d %s", body, code, answer, err, wantCode, want)
+	}
+}
+
+func TestProfile(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	store := profile.Store{Dir: filepath.Join(config, "coinbench", "profiles")}
+	err := store.Save(profile.Profile{
+		Name: "macro",
+		SamplingRegion: profile.Region{
+			X: 0.03,
+			Y: 0.30,
+			W: 0.10,
+			H: 0.40,
+		},
+		Target:    0.4,
+		JPEGLevel: 0.8,
+		Tolerance: 0.2,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	url := start(t, "none", "-fake", "-port", "0", "-out", out).url(t)
+	waitStatus(t, url, connected)
+	if code, got := get(t, url+"api/profiles"); code != http.StatusOK || got != `{"profiles":["macro"]}` {
+		t.Errorf("the profiles: got %d %s", code, got)
+	}
+	wantAnswer(t, url, `{"id":"1","side":"obverse","profile":"nope"}`, http.StatusBadRequest, `{"error":"unknown profile \"nope\""}`)
+
+	code, answer, err := post(url, "api/captures", "POST", `{"id":"1","side":"obverse","profile":"macro"}`)
+	want := fmt.Sprintf(`{"file":"1-obverse.dng","folder":%q,"profile":"macro","jpeg":"1-obverse.jpg","exposureError":`, out)
+	if err != nil || code != http.StatusCreated || !strings.HasPrefix(answer, want) {
+		t.Errorf("got %d %s, %v, want 201 %s...", code, answer, err, want)
+	}
+	if _, err := os.Stat(filepath.Join(out, "1-obverse.jpg")); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestNoProfileFolder(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	out := filepath.Join(t.TempDir(), "coins")
+	c := start(t, "none", "-fake", "-port", "0", "-out", out)
+	url := c.url(t)
+	const reason = "profiles can't be used: neither $XDG_CONFIG_HOME nor $HOME are defined"
+	if line := c.line(t); line != "coinbench: "+reason {
+		t.Errorf("printed %q, want why profiles can't be used", line)
+	}
+	waitStatus(t, url, connected)
+	if code, got := get(t, url+"api/profiles"); code != http.StatusInternalServerError || got != `{"error":"`+reason+`"}` {
+		t.Errorf("the profiles: got %d %s, want 500 with the reason", code, got)
+	}
+	wantAnswer(t, url, `{"id":"1","side":"obverse","profile":"macro"}`, http.StatusInternalServerError, `{"error":"`+reason+`"}`)
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("the capture with a profile made the folder: %v", err)
+	}
+
+	want := fmt.Sprintf(`{"file":"1-obverse.dng","folder":%q,"jpeg":"1-obverse.jpg","whiteBalance":"camera"}`, out)
+	wantAnswer(t, url, `{"id":"1","side":"obverse"}`, http.StatusCreated, want)
+	if _, err := os.Stat(filepath.Join(out, "1-obverse.jpg")); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestInterruptDuringAPhoto(t *testing.T) {
 	out := t.TempDir()
 	c := start(t, "loud", "-port", "0", "-out", out)
@@ -616,7 +688,7 @@ func TestInterruptDuringAPhoto(t *testing.T) {
 		t.Errorf("printed %q, want %q", lines, want)
 	}
 	wantPhoto(t, filepath.Join(out, "1-obverse.dng"), "15")
-	want := fmt.Sprintf(`201 {"file":"1-obverse.dng","folder":%q} <nil>`, out)
+	want := fmt.Sprintf(`201 {"file":"1-obverse.dng","folder":%q,"jpeg":"1-obverse.jpg","whiteBalance":"camera"} <nil>`, out)
 	if got := <-answered; got != want {
 		t.Errorf("the capture answered %s, want %s", got, want)
 	}

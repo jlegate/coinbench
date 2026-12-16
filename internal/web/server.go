@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jlegate/coinbench/internal/profile"
 	"github.com/jlegate/coinbench/internal/session"
 )
 
@@ -29,6 +30,9 @@ type Server struct {
 	out     string   // the folder that photos are saved in
 	streams sync.Map // the open live view streams by id, with their newest frames
 
+	profiles    profile.Store
+	profilesErr error // why profiles can't be used, or nil
+
 	// The long job that runs, such as a capture, one at a time. jobDone is
 	// closed when it ends.
 	jobMu   sync.Mutex
@@ -36,11 +40,14 @@ type Server struct {
 	jobDone chan struct{}
 }
 
-// New returns a server that saves photos in out.
-func New(s *session.Session, out string) *Server {
+// New returns a server that saves photos in out. If there is no folder for
+// profiles, profilesErr says why, and everything that needs none still works.
+func New(s *session.Session, out string, profiles profile.Store, profilesErr error) *Server {
 	return &Server{
-		session: s,
-		out:     out,
+		session:     s,
+		out:         out,
+		profiles:    profiles,
+		profilesErr: profilesErr,
 	}
 }
 
@@ -106,6 +113,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/magnification", s.magnification)
 	mux.HandleFunc("PUT /api/magnification", s.magnify)
 	mux.HandleFunc("POST /api/captures", s.capture)
+	mux.HandleFunc("GET /api/profiles", s.listProfiles)
 	mux.HandleFunc("GET /live.mjpg", s.live)
 	mux.HandleFunc("GET /api/sharpness", s.sharpness)
 	return mux

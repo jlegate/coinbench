@@ -6,13 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/jlegate/coinbench/internal/calibrate"
 	"github.com/jlegate/coinbench/internal/camera"
 	"github.com/jlegate/coinbench/internal/output"
+	"github.com/jlegate/coinbench/internal/profile"
 	"github.com/jlegate/coinbench/internal/session"
 )
 
@@ -25,18 +28,38 @@ const (
 
 	// The file that writable() saves and removes again.
 	checkFile = ".coinbench-check"
+
+	// How far beyond the profile's tolerance an exposure error is large, in
+	// stops. Photos vary a little, and a calibration can end at the tolerance.
+	largeMargin = 0.1
 )
 
 type captureRequest struct {
 	ID      string      `json:"id"`
 	Side    output.Side `json:"side"`
 	Replace bool        `json:"replace"`
+	// Profile is what the JPEG is corrected with. Without it, the JPEG is plain.
+	Profile string `json:"profile"`
 }
 
+// captureResponse is the answer once the RAW file is saved, with or without a
+// JPEG.
 type captureResponse struct {
-	File   string `json:"file"`
-	Folder string `json:"folder"`
-	AF     bool   `json:"af,omitempty"`
+	File    string `json:"file"`
+	Folder  string `json:"folder"`
+	AF      bool   `json:"af,omitempty"`
+	Profile string `json:"profile,omitempty"`
+	JPEG    string `json:"jpeg,omitempty"`
+	// WhiteBalance is cameraBalance or noBalance, for a plain JPEG.
+	WhiteBalance string `json:"whiteBalance,omitempty"`
+	// ExposureError is in stops, over 0 if the photo is too dark. A pointer, so
+	// that 0 is sent.
+	ExposureError *float64 `json:"exposureError,omitempty"`
+	Large         bool     `json:"large,omitempty"`
+	// Clipped is whether the sampling region was, so there is no JPEG.
+	Clipped bool `json:"clipped,omitempty"`
+	// JPEGError is why there is no JPEG.
+	JPEGError string `json:"jpegError,omitempty"`
 }
 
 // captureFailure is the answer to a capture that saved nothing.
@@ -64,8 +87,8 @@ func alreadyThere(name string) *captureFailure {
 	}
 }
 
-// capture takes a photo and saves its RAW file in s.out. It checks all it can
-// before the photo, as a photo that can't be saved is lost.
+// capture takes a photo and saves its RAW file and a JPEG in s.out. It checks all
+// it can before the photo, as a photo that can't be saved is lost.
 func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 	var req captureRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -82,9 +105,18 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("coin id: too long"))
 		return
 	}
+	var p *profile.Profile
+	if req.Profile != "" {
+		var code int
+		p, code, err = s.loadProfile(req.Profile)
+		if err != nil {
+			writeError(w, code, err)
+			return
+		}
+	}
 	// Answered after takePhoto() has freed the slot, so that the next
 	// capture and status after the answer find it free.
-	saved, failure := s.takePhoto(r.Context(), base, req.Replace)
+	saved, failure := s.takePhoto(r.Context(), base, req.Replace, p)
 	if failure != nil {
 		writeJSON(w, failure.code, failure)
 		return
@@ -93,9 +125,9 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 }
 
 // takePhoto takes the job slot, takes the photo and saves it as base plus
-// the photo's extension. Once the photo has started, it is saved even if ctx
-// ends.
-func (s *Server) takePhoto(ctx context.Context, base string, replace bool) (captureResponse, *captureFailure) {
+// the photo's extension, with a JPEG beside it. Once the photo has started, it
+// is saved even if ctx ends. p can be nil.
+func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *profile.Profile) (captureResponse, *captureFailure) {
 	running, ok := s.begin(captureJob)
 	if !ok {
 		return captureResponse{}, &captureFailure{
@@ -151,11 +183,73 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool) (capt
 	if err != nil {
 		return captureResponse{}, failed(http.StatusInternalServerError, fmt.Errorf("the photo was taken but not saved as %s: %w", name, err))
 	}
-	return captureResponse{
+	saved := captureResponse{
 		File:   name,
 		Folder: s.out,
 		AF:     photo.AF,
-	}, nil
+	}
+	s.addJPEG(&saved, base+".jpg", photo.Data, replace, p)
+	return saved, nil
+}
+
+// addJPEG makes a JPEG from the photo in saved, saves it as name and adds how
+// that went to saved. The photo is safe by then, so nothing here fails the
+// capture.
+func (s *Server) addJPEG(saved *captureResponse, name string, photo []byte, replace bool, p *profile.Profile) {
+	if p != nil {
+		saved.Profile = p.Name
+	}
+	// Or the photo would be removed below.
+	if strings.EqualFold(name, saved.File) {
+		saved.JPEGError = "the photo is not a RAW file"
+		return
+	}
+	// First, so that an old JPEG never stays beside a new photo.
+	if replace {
+		if err := removeFile(filepath.Join(s.out, name)); err != nil {
+			saved.JPEGError = fmt.Sprintf("the old %s could not be removed: %v", name, err)
+			return
+		}
+	}
+
+	made, err := makeJPEG(photo, p)
+	if made.correction != nil {
+		stops := made.correction.Error
+		saved.ExposureError = &stops
+		saved.Large = math.Abs(stops) > p.Tolerance+largeMargin
+	}
+	if err != nil {
+		saved.Clipped = errors.Is(err, calibrate.ErrClipped)
+		saved.JPEGError = err.Error()
+		return
+	}
+	err = output.Save(s.out, name, made.data, replace)
+	if errors.Is(err, fs.ErrExist) {
+		saved.JPEGError = "there already is a " + name
+		return
+	}
+	if err != nil {
+		saved.JPEGError = fmt.Sprintf("%s could not be saved: %v", name, err)
+		return
+	}
+	saved.JPEG = name
+	saved.WhiteBalance = made.whiteBalance
+}
+
+// removeFile removes the file at path if there is one. It leaves anything else,
+// such as a folder, alone and returns an error.
+func removeFile(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("it is not a regular file")
+	}
+	return os.Remove(path)
 }
 
 // writable makes dir and saves a file in it as Save() saves a photo.
