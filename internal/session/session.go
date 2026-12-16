@@ -42,6 +42,7 @@ type Session struct {
 	quit      chan struct{}
 	closeOnce sync.Once
 	done      chan struct{}
+	closeErr  error // of the camera, once done is closed
 
 	// Only run() and what it calls use these two.
 	cam  camera.Camera
@@ -74,12 +75,14 @@ func New(open func() (camera.Camera, error)) *Session {
 	return s
 }
 
-// Close waits for the running command, then closes the camera.
-func (s *Session) Close() {
+// Close waits for the running command, then closes the camera and returns the
+// camera's error.
+func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.quit)
 	})
 	<-s.done
+	return s.closeErr
 }
 
 // Status never waits for the camera.
@@ -147,10 +150,11 @@ func (v *Viewer) Close() {
 
 func (s *Session) run() {
 	defer close(s.done)
-	defer s.drop("")
+	defer func() { s.closeErr = s.drop("") }()
 
 	delay := firstConnectDelay
 	var retry <-chan time.Time
+	var unconfirmed bool // what retry is for
 	for {
 		select {
 		case <-s.quit:
@@ -173,7 +177,9 @@ func (s *Session) run() {
 		if s.cam != nil && retry == nil {
 			watched := s.watched()
 			if watched || s.live {
-				if err := s.liveView(watched); err != nil {
+				err := s.liveView(watched)
+				unconfirmed = errors.Is(err, camera.ErrNotConfirmed)
+				if err != nil {
 					s.failed(err)
 					retry = time.After(frameRetryDelay)
 				}
@@ -197,6 +203,10 @@ func (s *Session) run() {
 				s.drop(err.Error())
 			}
 		case <-s.wake:
+			// A new viewer doesn't wait for the next try to stop live view.
+			if unconfirmed && s.watched() {
+				retry = nil
+			}
 		}
 	}
 }
@@ -241,7 +251,11 @@ func (s *Session) exec(cmd command) {
 // liveView gets the next frame, or turns live view off if nobody is watching.
 func (s *Session) liveView(watched bool) error {
 	if !watched {
-		if err := s.cam.StopLiveView(); err != nil {
+		err := s.cam.StopLiveView()
+		if errors.Is(err, camera.ErrMaybeOn) {
+			s.live = false // not again, the rest is left to Close()
+		}
+		if err != nil {
 			return err
 		}
 		s.live = false
@@ -263,14 +277,20 @@ func (s *Session) failed(err error) {
 		s.drop(err.Error())
 		return
 	}
+	if errors.Is(err, camera.ErrNotConfirmed) {
+		s.setError("") // nothing that the user could do about it
+		return
+	}
 	s.setError(err.Error())
 }
 
 // drop closes the camera and ends every viewer. reason goes into the status.
-func (s *Session) drop(reason string) {
+// The error is the camera's. A camera that is gone has one too, so only
+// Close() passes it on.
+func (s *Session) drop(reason string) error {
+	var err error
 	if s.cam != nil {
-		// The camera may be gone, and there is nothing left to do about it.
-		_ = s.cam.Close()
+		err = s.cam.Close()
 		s.cam = nil
 		s.live = false
 	}
@@ -280,6 +300,7 @@ func (s *Session) drop(reason string) {
 	for v := range s.viewers {
 		s.remove(v)
 	}
+	return err
 }
 
 func (s *Session) watched() bool {

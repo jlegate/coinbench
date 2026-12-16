@@ -122,6 +122,7 @@ func errorCode(err error) int {
 		errors.Is(err, camera.ErrLiveViewOff):
 		return http.StatusConflict
 	case errors.Is(err, errBusy),
+		errors.Is(err, camera.ErrNotReady),
 		errors.Is(err, session.ErrNotConnected),
 		errors.Is(err, camera.ErrDisconnected):
 		return http.StatusServiceUnavailable

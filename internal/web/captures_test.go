@@ -566,6 +566,7 @@ func TestCaptureWhenTheCameraFails(t *testing.T) {
 		{camera.ErrNotManual, http.StatusConflict},
 		{errors.New("the camera said no"), http.StatusInternalServerError},
 		{fmt.Errorf("the cable: %w", camera.ErrDisconnected), http.StatusServiceUnavailable},
+		{fmt.Errorf("take a photo: %w: libgphoto2 error -110: I/O in progress", camera.ErrNotReady), http.StatusServiceUnavailable},
 	} {
 		cam := newPhotoCamera()
 		cam.failWith = tt.fail

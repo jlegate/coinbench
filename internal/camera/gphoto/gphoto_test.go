@@ -71,6 +71,9 @@ var cameraErrors = []error{
 	camera.ErrDisconnected,
 	camera.ErrNoCamera,
 	camera.ErrBusy,
+	camera.ErrNotReady,
+	camera.ErrNotConfirmed,
+	camera.ErrMaybeOn,
 	camera.ErrNotManual,
 	camera.ErrNotOffered,
 	camera.ErrLiveViewOff,
@@ -90,6 +93,22 @@ func onlyError(t *testing.T, err, want error) {
 	}
 }
 
+const (
+	// What the page shows for a change that a busy camera didn't take.
+	tryAgainText = "the camera is not ready, try again (libgphoto2 error -110)"
+	// What it shows elsewhere, after what was being done.
+	notReady = "the camera is not ready: libgphoto2 error -110: I/O in progress"
+)
+
+// wantError is onlyError() with the whole text.
+func wantError(t *testing.T, err, want error, text string) {
+	t.Helper()
+	onlyError(t, err, want)
+	if err.Error() != text {
+		t.Errorf("got %q, want %q", err, text)
+	}
+}
+
 func TestGPError(t *testing.T) {
 	tests := []struct {
 		rc   int
@@ -100,19 +119,19 @@ func TestGPError(t *testing.T) {
 		{-52, camera.ErrDisconnected, "Could not find the requested device on the USB port"},
 		{-1, nil, "Unspecified error"},
 		{-7, nil, "I/O problem"},
+		{-110, camera.ErrNotReady, "I/O in progress"},
 		{-10, nil, "Timeout reading from or writing to the port"},
 		{-34, nil, "Error reading from the port"},
 		{-35, nil, "Error writing to the port"},
 		{-105, nil, "Unknown model"},
 		{-108, nil, "File not found"},
-		{-110, nil, "I/O in progress"},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprint(tt.rc), func(t *testing.T) {
 			err := gpError("open the camera", tt.rc)
 			onlyError(t, err, tt.want)
-			if got := errors.Is(err, errCameraBusy); got != (tt.rc == -110) {
-				t.Errorf("errors.Is(%q, errCameraBusy) = %v", err, got)
+			if got := errors.Is(err, errNoAnswer); got != (tt.rc == -10) {
+				t.Errorf("errors.Is(%q, errNoAnswer) = %v", err, got)
 			}
 			if !strings.HasPrefix(err.Error(), "open the camera: ") {
 				t.Errorf("%q doesn't start with what was being done", err)
@@ -201,9 +220,17 @@ func wantClosed(t *testing.T, d *driver) {
 	wantView(t, d, whole)
 }
 
-// There is no camera, so every call that asks it fails.
+// There is no camera, so every call that asks it fails. Close() tries the stop
+// for a while, which takes no real time in here.
 func TestCloseAfterFailedFrame(t *testing.T) {
+	for _, reports := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) { closeAfterFailedFrame(t, reports) })
+	}
+}
+
+func closeAfterFailedFrame(t *testing.T, reports bool) {
 	d := unopened(t)
+	d.reports = reports
 	frame, err := d.LiveViewFrame()
 	onlyError(t, err, nil)
 	if frame != nil {
@@ -212,18 +239,517 @@ func TestCloseAfterFailedFrame(t *testing.T) {
 	if !strings.HasPrefix(err.Error(), "get a live view frame: ") {
 		t.Errorf("got %q, want it to say what failed", err)
 	}
-	// The failed call may have turned live view on, so now this asks.
-	onlyError(t, d.StopLiveView(), nil)
+	// The failed call may have turned live view on, so now this asks. After a
+	// first call that failed, libgphoto2 answers all others with -110.
+	wantError(t, d.StopLiveView(), camera.ErrNotReady, "stop live view: "+notReady)
 
-	err = d.Close()
-	onlyError(t, err, nil)
-	if !strings.HasPrefix(err.Error(), "stop live view: ") {
-		t.Errorf("Close: %v, want the error of the stop", err)
+	start := time.Now()
+	wantError(t, d.Close(), camera.ErrNotReady, mayBeOn+"stop live view: "+notReady)
+	if took := time.Since(start); took < time.Second {
+		t.Errorf("Close gave up after %v", took)
 	}
 	if err := d.Close(); err != nil {
 		t.Errorf("Close 2: %v", err)
 	}
 	wantClosed(t, d)
+}
+
+const mayBeOn = "live view may still be on, switch the camera off and on: "
+
+// stopCamera is a camera with live view, behind the real log. Like libgphoto2,
+// it logs what the camera has reported when the next call fetches it, and keeps
+// a copy of output that an accepted stop turns Off.
+type stopCamera struct {
+	t       *testing.T
+	log     *driver
+	on      bool
+	copy    string
+	waiting []string  // reports not fetched yet
+	late    time.Time // if set, when it reports that live view is off
+	calls   string    // each stop as s and each read as r
+
+	stops  []int // libgphoto2's results for the first stops, then 0
+	reads  []int // and for the first reads
+	report func(stops int) []string
+}
+
+// says is a report with output at value, as libgphoto2 2.5.27 words it.
+func says(value int) string {
+	return fmt.Sprintf("event 0: currentvalue of d1b0 is %d", value)
+}
+
+// newStopCamera returns a camera and a driver with live view on. It reports Off
+// after a stop, if live view was on.
+func newStopCamera(t *testing.T) (*stopCamera, *driver) {
+	c := &stopCamera{
+		t:    t,
+		log:  unopened(t),
+		on:   true,
+		copy: "PC",
+	}
+	c.report = func(int) []string {
+		if !c.on {
+			return nil
+		}
+		return []string{says(0)}
+	}
+	t.Cleanup(func() { c.log.Close() })
+	return c, &driver{
+		live:    true,
+		reports: true,
+		zoom:    5,
+	}
+}
+
+// say makes libgphoto2 log text, see TestKeptLines().
+func say(t *testing.T, d *driver, text string) {
+	t.Helper()
+	if _, _, err := d.download("/", text+" "); err == nil {
+		t.Fatal("got a file without a camera")
+	}
+}
+
+func (c *stopCamera) fetch() {
+	if !c.late.IsZero() && time.Now().After(c.late) {
+		c.waiting = append(c.waiting, says(0))
+		c.late = time.Time{}
+	}
+	for _, line := range c.waiting {
+		say(c.t, c.log, line)
+		if line == says(0) {
+			c.copy = "Off"
+		}
+	}
+	c.waiting = nil
+}
+
+func next(results *[]int) int {
+	if len(*results) == 0 {
+		return 0
+	}
+	rc := (*results)[0]
+	*results = (*results)[1:]
+	return rc
+}
+
+func (c *stopCamera) stop() error {
+	c.calls += "s"
+	c.fetch() // before it sends, as set_config() does
+	if rc := next(&c.stops); rc < 0 {
+		return gpError("stop live view", rc)
+	}
+	c.waiting = c.report(strings.Count(c.calls, "s"))
+	c.on = false
+	c.copy = "Off"
+	return nil
+}
+
+func (c *stopCamera) read(name string) (string, []string, error) {
+	c.calls += "r"
+	if name != "output" {
+		c.t.Errorf("read %s", name)
+	}
+	c.fetch()
+	if rc := next(&c.reads); rc < 0 {
+		return "", nil, gpError("read output", rc)
+	}
+	return c.copy, nil, nil
+}
+
+// wantOff checks what the driver knows after a stop.
+func wantOff(t *testing.T, d *driver, live, unsure bool) {
+	t.Helper()
+	if d.live != live || d.unsure != unsure {
+		t.Errorf("live %v, unsure %v, want %v, %v", d.live, d.unsure, live, unsure)
+	}
+	if !live {
+		wantView(t, d, whole)
+	}
+}
+
+func TestStopForGood(t *testing.T) {
+	const unset = "the camera did not report that live view is off"
+	silent := func(int) []string { return nil }
+	always := func(rc int) []int { return slices.Repeat([]int{rc}, 100) }
+	gone := gpError("stop live view", -52).Error()
+	for _, tt := range []struct {
+		name    string
+		setup   func(c *stopCamera, d *driver)
+		calls   string
+		wantErr string
+		live    bool
+		unsure  bool
+	}{
+		{"off at once", func(c *stopCamera, d *driver) {}, "rsr", "", false, false},
+		{"reported as 2.5.33 does", func(c *stopCamera, d *driver) {
+			c.report = func(int) []string { return []string{"    prop d1b0 value == 0x00000000 (u32)"} }
+		}, "rsr", "", false, false},
+		{"busy, then off", func(c *stopCamera, d *driver) { c.stops = []int{-110, -110} }, "rsrsrsr", "", false, false},
+		{"refused, then off", func(c *stopCamera, d *driver) { c.stops = []int{-1} }, "rsrsr", "", false, false},
+		{"still on, then off", func(c *stopCamera, d *driver) {
+			c.report = func(stops int) []string { return []string{says(2 - 2*(stops/2))} }
+		}, "rsrrsr", "", false, false},
+		{"on and off again", func(c *stopCamera, d *driver) {
+			c.report = func(int) []string { return []string{says(2), says(0)} }
+		}, "rsr", "", false, false},
+		{"a report that comes late", func(c *stopCamera, d *driver) {
+			c.report = func(int) []string {
+				c.late = time.Now().Add(50 * time.Millisecond)
+				return nil
+			}
+		}, "rsrr", "", false, false},
+		{"a first read that fails", func(c *stopCamera, d *driver) { c.reads = []int{-7} }, "rsr", "", false, false},
+		{"reported by a read that fails", func(c *stopCamera, d *driver) { c.reads = []int{0, -110} }, "rsr", "", false, false},
+
+		// libgphoto2's own copy of output says Off all the same.
+		{"nothing is reported", func(c *stopCamera, d *driver) { c.report = silent },
+			strings.Repeat("rsr", 21), mayBeOn + unset, false, true},
+		{"reported on", func(c *stopCamera, d *driver) {
+			c.report = func(int) []string { return []string{says(2)} }
+		}, strings.Repeat("rsr", 21), mayBeOn + unset, false, true},
+		{"a broken report", func(c *stopCamera, d *driver) {
+			c.report = func(int) []string { return []string{"event 0: currentvalue of d1b0 is"} }
+		}, strings.Repeat("rsr", 21), mayBeOn + unset, false, true},
+		{"reported off before the stop", func(c *stopCamera, d *driver) {
+			// Live view came on again, and that is all that is fetched first.
+			c.waiting = []string{says(0), says(2)}
+			c.copy = "PC"
+			c.fetch()
+			c.waiting = []string{says(0)}
+			d.unsure = true
+			c.report = silent
+		}, strings.Repeat("rsr", 21), mayBeOn + unset, false, true},
+		{"always busy", func(c *stopCamera, d *driver) { c.stops = always(-110) },
+			strings.Repeat("rs", 21), mayBeOn + "stop live view: " + notReady, true, false},
+
+		{"gone at the stop", func(c *stopCamera, d *driver) { c.stops = always(-52) }, "rs", gone, true, false},
+		{"busy, then gone", func(c *stopCamera, d *driver) { c.stops = []int{-110, -52} }, "rsrs", gone, true, false},
+		{"gone before the stop", func(c *stopCamera, d *driver) { c.reads = always(-52) },
+			"r", gpError("read output", -52).Error(), true, false},
+		{"no answer before the stop", func(c *stopCamera, d *driver) { c.reads = always(-10) },
+			"r", mayBeOn + gpError("read output", -10).Error(), true, false},
+		{"no answer to the stop", func(c *stopCamera, d *driver) { c.stops = always(-10) },
+			"rs", mayBeOn + gpError("stop live view", -10).Error(), true, false},
+		{"gone after the stop", func(c *stopCamera, d *driver) {
+			c.report = silent
+			c.reads = []int{0, -52}
+		}, "rsr", gpError("read output", -52).Error(), false, true},
+		{"no answer after the stop", func(c *stopCamera, d *driver) {
+			c.report = silent
+			c.reads = []int{0, -10}
+		}, "rsr", mayBeOn + gpError("read output", -10).Error(), false, true},
+
+		// The first frame failed. The camera reports nothing, as nothing changes.
+		{"live view never came on", func(c *stopCamera, d *driver) {
+			c.on = false
+			c.copy = "Off"
+		}, "rs", "", false, false},
+		// An earlier stop wrote that Off, so it proves nothing.
+		{"live view never came on after an unsure stop", func(c *stopCamera, d *driver) {
+			c.on = false
+			c.copy = "Off"
+			d.unsure = true
+		}, strings.Repeat("rsr", 21), mayBeOn + unset, false, true},
+
+		// Without reports the stop's own answer counts and nothing is read.
+		{"no reports", func(c *stopCamera, d *driver) { d.reports = false }, "s", "", false, false},
+		{"no reports, busy at first", func(c *stopCamera, d *driver) {
+			d.reports = false
+			c.stops = []int{-110}
+		}, "ss", "", false, false},
+		{"no reports, always refused", func(c *stopCamera, d *driver) {
+			d.reports = false
+			c.stops = always(-1)
+		}, strings.Repeat("s", 21), mayBeOn + gpError("stop live view", -1).Error(), true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newStopCamera(t)
+				tt.setup(c, d)
+				start := time.Now()
+				err := d.stopForGood(c.stop, c.read)
+				if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || err.Error() != tt.wantErr) {
+					t.Errorf("got the error %v, want %q", err, tt.wantErr)
+				}
+				if c.calls != tt.calls {
+					t.Errorf("made the calls %s, want %s", c.calls, tt.calls)
+				}
+				wantOff(t, d, tt.live, tt.unsure)
+				if took := time.Since(start); took > stopLimit {
+					t.Errorf("it took %v", took)
+				}
+			})
+		})
+	}
+
+	t.Run("slow calls", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, d := newStopCamera(t)
+			d.reports = false
+			start := time.Now()
+			err := d.stopForGood(func() error {
+				time.Sleep(200 * time.Millisecond)
+				return gpError("stop live view", -110)
+			}, nil)
+			onlyError(t, err, camera.ErrNotReady)
+			if took := time.Since(start); took < 1500*time.Millisecond || took > 2200*time.Millisecond {
+				t.Errorf("it took %v, want about 2 s", took)
+			}
+		})
+	})
+}
+
+// The session stops live view when nobody watches, and calls again as long as
+// it gets ErrNotConfirmed. The camera is closed some time later.
+func TestStopBeforeClose(t *testing.T) {
+	const unset = mayBeOn + "the camera did not report that live view is off"
+	silent := func(int) []string { return nil }
+	second := func(stops int) []string {
+		if stops == 1 {
+			return nil
+		}
+		return []string{says(0)}
+	}
+	five := strings.Repeat("rsr", 5)
+	for _, tt := range []struct {
+		name    string
+		setup   func(c *stopCamera)
+		wait    func(c *stopCamera) // between two calls
+		tries   int
+		stops   string // the calls of all tries
+		unsure  bool
+		close   string // the calls at close, if there is anything to do
+		wantErr string
+	}{
+		{"confirmed", func(c *stopCamera) {}, nil, 1, "rsr", false, "", ""},
+		{"confirmed by the second stop", func(c *stopCamera) { c.report = second }, nil, 2, "rsrrsr", false, "", ""},
+		{"reported late", func(c *stopCamera) { c.report = silent },
+			func(c *stopCamera) { c.waiting = []string{says(0)} }, 2, "rsrr", false, "", ""},
+		{"a read that fails", func(c *stopCamera) {
+			c.report = second
+			c.reads = []int{0, -7}
+		}, nil, 2, "rsrrsr", false, "", ""},
+		{"never confirmed", func(c *stopCamera) { c.report = silent }, nil, 5, five, true,
+			strings.Repeat("rsr", 21), unset},
+		{"refused from the second try on", func(c *stopCamera) {
+			c.report = silent
+			c.stops = append([]int{0}, slices.Repeat([]int{-110}, 100)...)
+		}, nil, 5, "rsrrsrsrsrs", true, strings.Repeat("rs", 21), mayBeOn + "stop live view: " + notReady},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, d := newStopCamera(t)
+				tt.setup(c)
+				start := time.Now()
+				for try := 1; ; try++ {
+					err := d.stopLiveView(c.stop, c.read)
+					if (err == nil) != (try == tt.tries) || err != nil && !errors.Is(err, camera.ErrNotConfirmed) {
+						t.Fatalf("try %d: got %v", try, err)
+					}
+					wantOff(t, d, false, err != nil || tt.unsure)
+					if err == nil {
+						break
+					}
+					if tt.wait != nil {
+						tt.wait(c)
+					}
+				}
+				if took := time.Since(start); took != 0 || c.calls != tt.stops {
+					t.Errorf("made the calls %s and waited %v, want %s and no wait", c.calls, took, tt.stops)
+				}
+				if !tt.unsure {
+					return
+				}
+
+				err := d.stopForGood(c.stop, c.read)
+				if err == nil || err.Error() != tt.wantErr {
+					t.Errorf("got the error %v, want %q", err, tt.wantErr)
+				}
+				if got := strings.TrimPrefix(c.calls, tt.stops); got != tt.close {
+					t.Errorf("closing made the calls %s, want %s", got, tt.close)
+				}
+				wantOff(t, d, false, true)
+			})
+		})
+	}
+
+	// Here too Close() needs only one more stop.
+	t.Run("confirmed at close", func(t *testing.T) {
+		c, d := newStopCamera(t)
+		d.live = false
+		d.unsure = true
+		if err := d.stopForGood(c.stop, c.read); err != nil || c.calls != "rsr" {
+			t.Errorf("got %v after the calls %s", err, c.calls)
+		}
+		wantOff(t, d, false, false)
+	})
+	t.Run("live view was on again in between", func(t *testing.T) {
+		c, d := newStopCamera(t)
+		c.report = silent
+		for range 2 {
+			for range maxStops - 1 {
+				onlyError(t, d.stopLiveView(c.stop, c.read), camera.ErrNotConfirmed)
+			}
+			d.live = true
+		}
+	})
+	// The reason is passed on, not hidden behind ErrNotConfirmed.
+	t.Run("gone or silent after the stop", func(t *testing.T) {
+		for _, tt := range []struct {
+			rc   int
+			want error
+			text string
+		}{
+			{-52, camera.ErrDisconnected, ""},
+			{-10, camera.ErrMaybeOn, "live view may still be on: "},
+		} {
+			c, d := newStopCamera(t)
+			c.report = silent
+			c.reads = []int{0, tt.rc}
+			text := tt.text + gpError("read output", tt.rc).Error()
+			wantError(t, d.stopLiveView(c.stop, c.read), tt.want, text)
+			wantOff(t, d, false, true)
+
+			// Only at the second try.
+			c, d = newStopCamera(t)
+			c.report = silent
+			c.reads = []int{0, 0, tt.rc}
+			wantError(t, d.stopLiveView(c.stop, c.read), camera.ErrNotConfirmed, "the camera did not report that live view is off")
+			wantError(t, d.stopLiveView(c.stop, c.read), tt.want, text)
+			if c.calls != "rsrr" {
+				t.Errorf("%d: made the calls %s", tt.rc, c.calls)
+			}
+			wantOff(t, d, false, true)
+		}
+	})
+	// Live view is on, so here the session has to try again.
+	t.Run("no answer to the stop", func(t *testing.T) {
+		c, d := newStopCamera(t)
+		c.stops = []int{-10}
+		err := d.stopLiveView(c.stop, c.read)
+		wantError(t, err, nil, gpError("stop live view", -10).Error())
+		wantOff(t, d, true, false)
+	})
+	// A stop that the camera refused leaves live view on. The session tries
+	// again without end.
+	t.Run("refused", func(t *testing.T) {
+		c, d := newStopCamera(t)
+		c.stops = slices.Repeat([]int{-110}, 2*maxStops)
+		for range 2 * maxStops {
+			wantError(t, d.stopLiveView(c.stop, c.read), camera.ErrNotReady, "stop live view: "+notReady)
+			if !d.live || d.unsure {
+				t.Errorf("live %v, unsure %v", d.live, d.unsure)
+			}
+		}
+	})
+}
+
+// Close() asks the camera exactly when live view may be on. There is none here,
+// so it can only fail then.
+func TestCloseAsksWhenUnsure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tt := range []struct{ live, unsure, want bool }{
+			{false, false, false},
+			{true, false, true},
+			{false, true, true},
+		} {
+			d := unopened(t)
+			d.reports = true
+			d.live = tt.live
+			d.unsure = tt.unsure
+			if err := d.StopLiveView(); (err != nil) != tt.want {
+				t.Errorf("live %v, unsure %v: StopLiveView() gave %v", tt.live, tt.unsure, err)
+			}
+			err := d.Close()
+			if got := err != nil && strings.HasPrefix(err.Error(), mayBeOn); got != tt.want {
+				t.Errorf("live %v, unsure %v: got %v", tt.live, tt.unsure, err)
+			}
+			wantClosed(t, d)
+		}
+	})
+}
+
+// Two can listen at once, as they do while connecting. libgphoto2 logs the name
+// of a file that it is asked about, also without a camera.
+func TestKeptLines(t *testing.T) {
+	d := unopened(t)
+	defer d.Close()
+	log := func(text string) {
+		t.Helper()
+		say(t, d, text)
+	}
+	const (
+		size = "d1d3 size=5184x3456"
+		on   = "prop d1b0 value == 0x00000002 (u32)"
+		off  = "prop d1b0 value == 0x00000000 (u32)"
+	)
+	wantLines := func(when string, focus, output keptLine, wantFocus, wantOutput string) {
+		t.Helper()
+		if got := focus.text(); !strings.Contains(got, wantFocus) || (got == "") != (wantFocus == "") {
+			t.Errorf("%s: the focus line is %q, want %q", when, got, wantFocus)
+		}
+		if got := output.text(); !strings.Contains(got, wantOutput) || (got == "") != (wantOutput == "") {
+			t.Errorf("%s: the output line is %q, want %q", when, got, wantOutput)
+		}
+	}
+
+	focus := logFocus()
+	output := logOutput()
+	wantLines("at first", focus, output, "", "")
+	log("IMG_0001.CR2")
+	wantLines("after another line", focus, output, "", "")
+	log(on)
+	log(size)
+	log(size + " again")
+	log(says(0)) // the other wording
+	wantLines("with both", focus, output, size+" '", says(0))
+	if !output.off() {
+		t.Errorf("%q isn't taken for off", output.text())
+	}
+	output.clear()
+	wantLines("after clear()", focus, output, size+" '", "")
+	if output.off() {
+		t.Error("off without a line")
+	}
+	log(off)
+	wantLines("with a new line", focus, output, size+" '", off)
+	focus.stop()
+
+	// The other one goes on, and one that starts now gets what comes now.
+	log(on)
+	later := logFocus()
+	log(size)
+	wantLines("with the first one stopped", later, output, size, on)
+	output.stop()
+	log(off)
+	wantLines("with no output", later, later, size, size)
+	later.stop()
+}
+
+func TestOutputReport(t *testing.T) {
+	for _, tt := range []struct {
+		line string
+		want uint64
+		ok   bool
+	}{
+		{"event 0: currentvalue of d1b0 is 0", 0, true},
+		{"event 40: currentvalue of d1b0 is 2", 2, true},
+		{"event 0: currentvalue of d1b0 is a", 10, true},
+		{"event 0: currentvalue of d1b0 is 0 and more", 0, true},
+		{"    prop d1b0 value == 0x00000000 (u32)", 0, true},
+		{"    prop d1b0 value == 0x00000002 (u32)", 2, true},
+		{"", 0, false},
+		{"event 0: currentvalue of d1b0 is ", 0, false},
+		{"event 0: currentvalue of d1b0 is off", 0, false},
+		{"event 0: currentvalue of d1b1 is 0", 0, false},
+		{"    prop d1b0 value == ", 0, false},
+		{"    prop d1b0 value == 0x (u32)", 0, false},
+		{"event 40: EOS prop d1b0 (EOS_EVFOutputDevice) info record, datasize is 4", 0, false},
+	} {
+		if got, ok := outputReport(tt.line); got != tt.want || ok != tt.ok {
+			t.Errorf("%q: got %d, %v, want %d, %v", tt.line, got, ok, tt.want, tt.ok)
+		}
+	}
 }
 
 func TestCheckJPEG(t *testing.T) {
@@ -475,8 +1001,34 @@ func TestSetSetting(t *testing.T) {
 		c.writeErr = gpError("set iso", -1)
 		err := setSetting(c.read, c.write, camera.ISO, "200")
 		onlyError(t, err, nil)
-		if !errors.Is(err, c.writeErr) {
-			t.Errorf("got %v", err)
+		if !errors.Is(err, c.writeErr) || len(c.writes) != 1 {
+			t.Errorf("got %v, wrote %q", err, c.writes)
+		}
+	})
+	t.Run("busy at first", func(t *testing.T) {
+		shortBusyWait(t)
+		c := newTestCamera()
+		err := setSetting(c.read, busyFirst(c, 2), camera.ISO, "200")
+		if err != nil || !slices.Equal(c.writes, slices.Repeat([]string{"iso=200"}, 3)) || c.values["iso"] != "200" {
+			t.Errorf("got %v, wrote %q, iso is %q", err, c.writes, c.values["iso"])
+		}
+	})
+	t.Run("always busy", func(t *testing.T) {
+		shortBusyWait(t)
+		c := newTestCamera()
+		err := setSetting(c.read, busyFirst(c, always), camera.ISO, "200")
+		onlyError(t, err, camera.ErrNotReady)
+		if err.Error() != "set iso: "+notReady || !slices.Equal(c.writes, slices.Repeat([]string{"iso=200"}, 5)) || c.values["iso"] != "100" {
+			t.Errorf("got %q, wrote %q, iso is %q", err, c.writes, c.values["iso"])
+		}
+	})
+	t.Run("never sent to a busy camera", func(t *testing.T) {
+		c := newTestCamera()
+		onlyError(t, setSetting(c.read, busyFirst(c, always), camera.ISO, "Auto"), camera.ErrNotOffered)
+		c.values["autoexposuremode"] = "TV"
+		onlyError(t, setSetting(c.read, busyFirst(c, always), camera.ISO, "200"), camera.ErrNotManual)
+		if c.writes != nil {
+			t.Errorf("wrote %q", c.writes)
 		}
 	})
 }
@@ -501,6 +1053,28 @@ func TestUseRAW(t *testing.T) {
 		want := "could not set the camera to RAW: " + c.writeErr.Error()
 		if err.Error() != want {
 			t.Errorf("got %q, want %q", err, want)
+		}
+	})
+	t.Run("busy", func(t *testing.T) {
+		shortBusyWait(t)
+		c := newTestCamera()
+		c.values["imageformat"] = "Large Fine JPEG"
+		err := useRAW(c.read, busyFirst(c, 1))
+		if err != nil || !slices.Equal(c.writes, []string{"imageformat=RAW", "imageformat=RAW"}) || c.values["imageformat"] != "RAW" {
+			t.Errorf("once: %v, wrote %q, the format is %q", err, c.writes, c.values["imageformat"])
+		}
+
+		c = newTestCamera()
+		c.values["imageformat"] = "Large Fine JPEG"
+		err = useRAW(c.read, busyFirst(c, always))
+		onlyError(t, err, camera.ErrNotReady)
+		if want := "could not set the camera to RAW: set imageformat: " + notReady; err.Error() != want || len(c.writes) != 5 {
+			t.Errorf("always: got %q, wrote %q, want %q", err, c.writes, want)
+		}
+
+		c = newTestCamera()
+		if err := useRAW(c.read, busyFirst(c, always)); err != nil || c.writes != nil {
+			t.Errorf("already RAW: %v, wrote %q", err, c.writes)
 		}
 	})
 	t.Run("no such setting", func(t *testing.T) {
@@ -577,6 +1151,19 @@ func busyFirst(c *testCamera, n int) writeFunc {
 	}
 }
 
+// busyOn is busyFirst() for one setting. Writes of any other go through.
+func busyOn(c *testCamera, setting string, n int) writeFunc {
+	busy := busyFirst(c, n)
+	return func(name, value string) error {
+		if name != setting {
+			return c.write(name, value)
+		}
+		return busy(name, value)
+	}
+}
+
+const always = 1 << 30
+
 func TestWriteWhenReady(t *testing.T) {
 	shortBusyWait(t)
 	for busy := range busyTries {
@@ -595,9 +1182,8 @@ func TestWriteWhenReady(t *testing.T) {
 	t.Run("always busy", func(t *testing.T) {
 		c := newTestCamera()
 		err := writeWhenReady(busyFirst(c, busyTries+1), "iso", "200")
-		onlyError(t, err, nil)
-		want := "set iso: the camera is not ready: libgphoto2 error -110: I/O in progress"
-		if !errors.Is(err, errCameraBusy) || err.Error() != want {
+		onlyError(t, err, camera.ErrNotReady)
+		if want := "set iso: " + notReady; err.Error() != want {
 			t.Errorf("got %q, want %q", err, want)
 		}
 		if len(c.writes) != 5 || c.values["iso"] != "100" {
@@ -807,8 +1393,15 @@ func TestSettingWithoutCamera(t *testing.T) {
 	if value != "" || choices != nil {
 		t.Errorf("got %q, %q and an error", value, choices)
 	}
-	wantStart(d.SetSetting(camera.ISO, "200"), "read autoexposuremode: ")
-	wantStart(d.setConfig("iso", "200"), "set iso: ")
+	// After a first call that failed, libgphoto2 answers all others with -110.
+	// Only a change says to try again.
+	wantError(t, d.SetSetting(camera.ISO, "200"), camera.ErrNotReady, tryAgainText)
+	wantError(t, d.setConfig("iso", "200"), camera.ErrNotReady, "set iso: "+notReady)
+	_, _, err = d.Setting(camera.ISO)
+	wantError(t, err, camera.ErrNotReady, "read autoexposuremode: "+notReady)
+	fresh := unopened(t)
+	defer fresh.Close()
+	wantStart(fresh.SetSetting(camera.ISO, "200"), "read autoexposuremode: ")
 }
 
 // view is what live view shows, with the part's corner in fractions of the frame.
@@ -1012,6 +1605,41 @@ func TestMagnify(t *testing.T) {
 			wantView(t, d, tt.want)
 		}
 	})
+	t.Run("the camera is busy", func(t *testing.T) {
+		shortBusyWait(t)
+		const toCorner, to5x, to1x = "eoszoomposition=0,0", "eoszoom=5", "eoszoom=1"
+		five := func(write string) []string { return slices.Repeat([]string{write}, 5) }
+		for _, tt := range []struct {
+			name   string
+			from   view
+			zoom   float64
+			busy   string
+			times  int
+			writes []string
+			want   view
+			ok     bool
+		}{
+			{"position once", whole, 5, "eoszoomposition", 1, []string{toCorner, toCorner, to5x}, corner, true},
+			{"position always", spot, 5, "eoszoomposition", always, five(toCorner), spot, false},
+			{"zoom once", whole, 5, "eoszoom", 1, []string{toCorner, to5x, to5x}, corner, true},
+			{"zoom always from 1x", whole, 5, "eoszoom", always, slices.Concat([]string{toCorner}, five(to5x)), whole, false},
+			// The picture has moved, only the 5x after it failed.
+			{"zoom always at 5x", spot, 5, "eoszoom", always, slices.Concat([]string{toCorner}, five(to5x)), corner, false},
+			{"back to 1x once", spot, 1, "eoszoom", 1, []string{to1x, to1x}, whole, true},
+			{"back to 1x always", spot, 1, "eoszoom", always, five(to1x), spot, false},
+		} {
+			c := newTestCamera()
+			d := showing(tt.from)
+			err := d.magnify(busyOn(c, tt.busy, tt.times), tt.zoom, 0, 0)
+			if (err == nil) != tt.ok || !slices.Equal(c.writes, tt.writes) {
+				t.Errorf("%s: got %v, wrote %q, want %q", tt.name, err, c.writes, tt.writes)
+			}
+			if !tt.ok {
+				onlyError(t, err, camera.ErrNotReady)
+			}
+			wantView(t, d, tt.want)
+		}
+	})
 	t.Run("the sensor size is not known", func(t *testing.T) {
 		d := unopened(t)
 		defer d.Close()
@@ -1045,6 +1673,10 @@ func TestMagnify(t *testing.T) {
 
 // There is no camera, so every call that asks it fails.
 func TestMagnificationWithoutCamera(t *testing.T) {
+	synctest.Test(t, magnificationWithoutCamera) // Close() tries for a while
+}
+
+func magnificationWithoutCamera(t *testing.T) {
 	d := unopened(t)
 	defer d.Close()
 	wantView(t, d, whole)
@@ -1062,20 +1694,13 @@ func TestMagnificationWithoutCamera(t *testing.T) {
 	if _, err := d.LiveViewFrame(); err == nil {
 		t.Fatal("got a frame without a camera")
 	}
-	err = d.SetMagnification(5, 0, 0)
-	onlyError(t, err, nil)
-	if !strings.HasPrefix(err.Error(), "set eoszoomposition: ") {
-		t.Errorf("5x: got %q, want it to say what failed", err)
-	}
+	// After a first call that failed, libgphoto2 answers all others with -110.
+	wantError(t, d.SetMagnification(5, 0, 0), camera.ErrNotReady, tryAgainText)
 	wantView(t, d, whole)
 
 	// As if 5x had worked.
 	d.zoom, d.part = 5, camera.Part{X: 0.2, Y: 0.5, W: 0.2, H: 0.2}
-	err = d.SetMagnification(1, 0, 0)
-	onlyError(t, err, nil)
-	if !strings.HasPrefix(err.Error(), "set eoszoom: ") {
-		t.Errorf("1x: got %q, want it to say what failed", err)
-	}
+	wantError(t, d.SetMagnification(1, 0, 0), camera.ErrNotReady, tryAgainText)
 	wantView(t, d, spot)
 	if err := d.Close(); err == nil {
 		t.Error("Close: got no error from the stop")
@@ -1141,6 +1766,19 @@ func TestPrepare(t *testing.T) {
 	if af, err := prepare(c.read, c.write); af || err != errTestWrite {
 		t.Errorf("the target can't be set: af %v, %v", af, err)
 	}
+	shortBusyWait(t)
+	c = onCard()
+	want = slices.Repeat(want, 2)
+	if af, err := prepare(c.read, busyFirst(c, 1)); !af || err != nil || !slices.Equal(c.writes, want) || c.values["capturetarget"] != "Internal RAM" {
+		t.Errorf("busy once: af %v, %v, wrote %q, want %q", af, err, c.writes, want)
+	}
+	c = onCard()
+	c.failRead = "focusmode" // must not be reached
+	_, err := prepare(c.read, busyFirst(c, always))
+	onlyError(t, err, camera.ErrNotReady)
+	if len(c.writes) != 5 {
+		t.Errorf("always busy: wrote %q", c.writes)
+	}
 	c = onCard()
 	c.writeErr = gpError("set capturetarget", -52)
 	af, err := prepare(c.read, c.write)
@@ -1203,7 +1841,7 @@ func TestShoot(t *testing.T) {
 		const hint = " (the lens is on AF, so the camera may not have found focus)"
 		c := newTestCamera()
 		c.captureErr = gpError("take a photo", -110)
-		onlyError(t, failed(t, c, false, c.captureErr.Error(), "capture"), nil)
+		onlyError(t, failed(t, c, false, c.captureErr.Error(), "capture"), camera.ErrNotReady)
 		c = newTestCamera()
 		c.captureErr = gpError("take a photo", -1)
 		onlyError(t, failed(t, c, true, c.captureErr.Error()+hint, "capture"), nil)
@@ -1334,6 +1972,29 @@ func TestTakePhoto(t *testing.T) {
 			t.Errorf("got AF %v, %v", photo.AF, err)
 		}
 	})
+	t.Run("busy after the shot", func(t *testing.T) {
+		shortBusyWait(t)
+		position, zoom := atSpot[0], atSpot[1]
+		for _, tt := range []struct {
+			busy  string
+			times int
+			again []string
+			want  view
+		}{
+			{"eoszoomposition", 1, []string{position, position, zoom}, spot},
+			{"eoszoom", 1, []string{position, zoom, zoom}, spot},
+			{"eoszoom", always, []string{position, zoom, zoom, zoom, zoom, zoom}, whole},
+		} {
+			c := newTestCamera()
+			d := showing(spot)
+			photo, err := d.takePhoto(c.read, busyOn(c, tt.busy, tt.times), c)
+			// The photo is not lost over it, and not taken again.
+			if want := slices.Concat(photoCalls, tt.again); err != nil || !bytes.Equal(photo.Data, c.photo) || !slices.Equal(c.writes, want) {
+				t.Errorf("%s busy %d times: got %q, %v, made the calls %q, want %q", tt.busy, tt.times, photo.Data, err, c.writes, want)
+			}
+			wantView(t, d, tt.want)
+		}
+	})
 	t.Run("5x can't be shown again", func(t *testing.T) {
 		for failAt := 1; failAt <= 2; failAt++ {
 			c := newTestCamera()
@@ -1360,7 +2021,9 @@ func TestPhotoWithoutCamera(t *testing.T) {
 	defer d.Close()
 	wantStart := func(err error, start string) {
 		t.Helper()
-		onlyError(t, err, nil)
+		if err == nil {
+			t.Fatalf("got no error, want %q", start)
+		}
 		if !strings.HasPrefix(err.Error(), start) {
 			t.Errorf("got %q, want it to start with %q", err, start)
 		}
@@ -1382,6 +2045,12 @@ func TestPhotoWithoutCamera(t *testing.T) {
 		t.Errorf("got %d bytes of %d and an error", len(data), size)
 	}
 	d.remove("/", "capt0000.cr2") // has nothing to return
+
+	// The shutter may have fired, so this must not say to try again.
+	_, err = d.TakePhoto()
+	wantError(t, err, camera.ErrNotReady, "read autoexposuremode: "+notReady)
+	_, _, err = d.capture()
+	wantError(t, err, camera.ErrNotReady, "take a photo: "+notReady)
 }
 
 // TestSensorSizeLogged needs a Canon EOS camera on USB, and
@@ -2041,14 +2710,27 @@ func TestLiveView(t *testing.T) {
 		}
 	}
 
-	if err := cam.StopLiveView(); err != nil {
-		t.Fatal(err)
+	// confirmed checks that the camera reported that this stop worked.
+	d := cam.(*driver)
+	confirmed := func(what string, stop func() error) {
+		t.Helper()
+		log := logOutput()
+		defer log.stop()
+		if err := stop(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		t.Logf("%s: the log says %q", what, log.text())
+		if !log.off() || !d.reports || d.live || d.unsure {
+			t.Errorf("%s isn't confirmed: reports %v, live %v, unsure %v", what, d.reports, d.live, d.unsure)
+		}
 	}
-	t.Log("live view is stopped")
+	confirmed("StopLiveView()", cam.StopLiveView)
 	time.Sleep(3 * time.Second)
 	if took := frame(); took < 500*time.Millisecond {
 		t.Errorf("the frame after the stop took %v, so live view was still on", took)
 	}
+	confirmed("the stop that Close() makes", func() error { return d.stopForGood(d.sendStop, d.config) })
+	frame()
 
 	if err := cam.Close(); err != nil {
 		t.Fatal(err)
@@ -2227,6 +2909,12 @@ func checkOpened(t *testing.T, cam camera.Camera) {
 	t.Logf("the aspect ratio is %q of %q, the match for %v is %q", ratio, choices, d.sensor, want)
 	if err != nil || !found || ratio != want {
 		t.Errorf("the aspect ratio: got %q, %v, want %q", ratio, err, want)
+	}
+	// Without the report, Close() goes by the camera's answer to the stop and
+	// says nothing about it. So a libgphoto2 that words its log in another way
+	// shows up here.
+	if _, _, err := d.config("output"); err == nil && !d.reports {
+		t.Error("the camera has the setting output, but nothing was logged about it while connecting")
 	}
 	for i := range 2 {
 		if err := cam.Close(); err != nil {
