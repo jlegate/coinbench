@@ -79,7 +79,7 @@ func TestLongProfileNameFits(t *testing.T) {
 	p.click("delete-profile")
 	p.js(`
 		profileNote.textContent = profile.value;
-		showPhotoNote("Taken with shutter 1/45, but " + profile.value + " uses 1/30.");`)
+		showNote(photoNote, "Taken with shutter 1/45, but " + profile.value + " uses 1/30.");`)
 	for _, size := range []struct{ width, height int }{
 		{1826, 965},
 		{360, 800},

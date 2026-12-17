@@ -114,7 +114,7 @@ func TestProfileBox(t *testing.T) {
 		document.getElementById("differs-note").role,
 		document.getElementById("set-profile").textContent,
 	].join()`)
-	if want := `"exposure,magnify,profiles,profile-note,photo-form,profiles,Profile,status,Set the profile's settings"`; got != want {
+	if want := `"exposure,magnify,profiles,profile-note,photo-form,saved-form,profiles,Profile,status,Set the profile's settings"`; got != want {
 		t.Errorf("the page has %s, want %s", got, want)
 	}
 
@@ -364,7 +364,7 @@ func TestPhotoRightAfterChoosing(t *testing.T) {
 	p.click("take-photo")
 	p.waitPhotoNote("after the photo", ts.savedBoth("1-obverse")+"\nWith the profile side the background was on target")
 	p.wantRequests("after the photo", "PUT /api/settings", "PUT /api/settings", "PUT /api/settings",
-		`POST /api/captures {"id":"1","side":"obverse","profile":"side"}`)
+		`POST /api/captures {"id":"1","side":"obverse","profile":"side"}`, "GET /api/photos")
 	cam.wantChanges(t, "before the photo", "aperture=11", "iso=400", "shutter=1/30")
 	if got := strings.Join(cam.shutters, " "); got != "1/30" {
 		t.Errorf("the photo was taken at %s, want the profile's 1/30", got)

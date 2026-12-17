@@ -321,7 +321,7 @@ func TestEnterTakesThePhoto(t *testing.T) {
 	letGo()
 	p.waitPhotoNote("after the photo", ts.savedNote("123-obverse.dng"))
 	cam.wantPhotos(t, 1)
-	p.wantRequests("after two presses of Enter", `POST /api/captures {"id":"123","side":"obverse"}`)
+	p.wantRequests("after two presses of Enter", `POST /api/captures {"id":"123","side":"obverse"}`, "GET /api/photos")
 	p.wantFocus("after the photo", "coin-id")
 	if got := p.js(`window.stayed`); got != "true" {
 		t.Error("the page was loaded again")
@@ -397,7 +397,7 @@ func TestReplaceQuestion(t *testing.T) {
 		t.Error("the question is still there after Replace it")
 	}
 	capture := `POST /api/captures {"id":"123","side":"obverse"}`
-	p.wantRequests("after the question", capture, capture, `POST /api/captures {"id":"123","side":"obverse","replace":true}`)
+	p.wantRequests("after the question", capture, capture, `POST /api/captures {"id":"123","side":"obverse","replace":true}`, "GET /api/photos")
 	if got := p.js("confirms"); got != "0" {
 		t.Errorf("confirm() was called %s times", got)
 	}
@@ -573,7 +573,7 @@ func TestChangeRightBeforeThePhoto(t *testing.T) {
 	p.choose("shutter=1/90")
 	p.click("take-photo")
 	p.waitPhotoNote("after the photo", ts.savedNote("1-obverse.dng"))
-	if got := p.requests(); got != `"PUT /api/settings\nPUT /api/settings answered\nPOST /api/captures {\"id\":\"1\",\"side\":\"obverse\"}\nPOST /api/captures answered"` {
+	if got := p.requests(); got != `"PUT /api/settings\nPUT /api/settings answered\nPOST /api/captures {\"id\":\"1\",\"side\":\"obverse\"}\nPOST /api/captures answered\nGET /api/photos\nGET /api/photos answered"` {
 		t.Errorf("the page sent %s, want the change answered before the capture", got)
 	}
 	cam.setPhoto(func() {
@@ -700,7 +700,7 @@ func TestPageDuringALongPhoto(t *testing.T) {
 	})
 	p.wantFocus("after the photo", "take-photo")
 	p.passTime(time.Second)
-	p.wantRequests("after the photo", "GET /api/status", "GET /api/settings", "GET /api/magnification", "GET /api/profiles")
+	p.wantRequests("after the photo", "GET /api/photos", "GET /api/status", "GET /api/settings", "GET /api/magnification", "GET /api/profiles")
 }
 
 func TestPhotoFromAnotherPage(t *testing.T) {
@@ -933,7 +933,7 @@ func TestPageOpenedDuringAPhoto(t *testing.T) {
 	if got := p.js(`document.getElementById("take-photo").disabled`); got != "true" {
 		t.Errorf("during the photo the button's disabled is %s, want true", got)
 	}
-	p.wantRequests("during the photo", "GET /api/status", "GET /api/profiles")
+	p.wantRequests("during the photo", "GET /api/status", "GET /api/profiles", "GET /api/photos")
 
 	letGo()
 	wantCode(t, answer, http.StatusCreated)
@@ -1086,14 +1086,14 @@ func TestProfileDropdown(t *testing.T) {
 	p.typeID("1")
 	p.click("take-photo")
 	p.waitPhotoNote("without a profile", ts.savedBoth("1-obverse"))
-	p.wantRequests("without a profile", `POST /api/captures {"id":"1","side":"obverse"}`)
+	p.wantRequests("without a profile", `POST /api/captures {"id":"1","side":"obverse"}`, "GET /api/photos")
 
 	p.typeID("2")
 	p.js(`document.getElementById("profile").focus()`)
 	p.press("ArrowDown", 40)
 	p.click("take-photo")
 	p.waitPhotoNote("with a profile", ts.savedBoth("2-obverse")+"\nWith the profile "+markup+" the background was on target")
-	p.wantRequests("with a profile", `POST /api/captures {"id":"2","side":"obverse","profile":"a <b>bold"}`)
+	p.wantRequests("with a profile", `POST /api/captures {"id":"2","side":"obverse","profile":"a <b>bold"}`, "GET /api/photos")
 	p.wantFocus("after the photo", "profile")
 	if got := unquote(t, p.js(`document.getElementById("profile").value`)); got != markup {
 		t.Errorf("after the photo the profile is %q, want it kept", got)
@@ -1300,10 +1300,10 @@ func TestNoteForAJPEG(t *testing.T) {
 	}
 
 	// Names and reasons are text, and a note isn't written twice.
-	p.js(`showPhotoNote("a <b>b", "c")`)
+	p.js(`showNote(photoNote, "a <b>b", "c")`)
 	p.wantPhotoNote("with markup in it", "a <b>b\nc")
 	p.countNoteWrites()
-	p.js(`showPhotoNote("a <b>b", "c")`)
+	p.js(`showNote(photoNote, "a <b>b", "c")`)
 	if got := p.js("noteWrites"); got != "0" {
 		t.Errorf("the same note was written %s times", got)
 	}
@@ -1337,7 +1337,7 @@ func TestReplaceKeepsTheProfile(t *testing.T) {
 	p.click("replace")
 	p.waitPhotoNote("after Replace it", saved)
 	p.wantRequests("after Replace it", `POST /api/captures {"id":"1","side":"obverse","profile":"macro"}`,
-		`POST /api/captures {"id":"1","side":"obverse","profile":"macro","replace":true}`)
+		`POST /api/captures {"id":"1","side":"obverse","profile":"macro","replace":true}`, "GET /api/photos")
 
 	p.click("take-photo")
 	p.waitQuestion()

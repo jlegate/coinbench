@@ -37,7 +37,19 @@ const setButton = document.getElementById("set-profile");
 const question = document.getElementById("question");
 const questionText = document.getElementById("question-text");
 const photoNote = document.getElementById("photo-note");
-const anotherPhoto = "A photo is being taken";
+const savedForm = document.getElementById("saved-form");
+const savedBox = document.getElementById("saved");
+const savedPhoto = document.getElementById("saved-photo");
+const savedLine = document.getElementById("saved-line");
+const jpegProfile = document.getElementById("jpeg-profile");
+const fromRecord = jpegProfile.options[1];
+const jpegLevel = document.getElementById("jpeg-level");
+const makeButton = document.getElementById("make-jpeg");
+const jpegQuestion = document.getElementById("jpeg-question");
+const jpegKeep = document.getElementById("jpeg-keep");
+const savedNote = document.getElementById("saved-note");
+// Joins names as the server does.
+const nameList = new Intl.ListFormat("en-GB");
 
 // The id of the stream that the picture shows.
 let stream = "";
@@ -70,15 +82,18 @@ let unreadable = false;
 const sending = new Set();
 // Whether this page's capture is on its way.
 let taking = false;
+// Whether this page's JPEG is on its way.
+let making = false;
 // The long job that the last status named, such as "capture", or "".
 let running = "";
-// Counts the answers to this page's captures. A status asked for before the
-// newest says nothing about running.
+// Counts the answers to this page's captures and JPEGs. A status asked for
+// before the newest says nothing about running.
 let captures = 0;
-// Whether the controls are disabled for a photo, and the control that had the
-// focus when they were.
+// Whether the controls are disabled for a photo or a JPEG, the control that
+// had the focus when they were, and the one that gets it if that has gone.
 let busy = false;
 let focused = null;
+let fallback = takeButton;
 // The capture that the question asks about.
 let asked;
 // What the last list said about each profile, by its name.
@@ -90,6 +105,13 @@ let unlisted = "";
 const cantList = "The profiles can't be read: ";
 // Whether a new profile is on its way.
 let creating = false;
+// The folder and the saved photos from the last list, by file name.
+let savedFolder = "";
+let savedPhotos = new Map();
+// The saved profile last chosen for a JPEG, kept for the next photo without a record.
+let kept = "";
+// The JPEG that the question asks about.
+let askedJPEG;
 
 async function readStatus() {
   const response = await fetch(`/api/status?stream=${stream}`);
@@ -324,12 +346,14 @@ async function sendSetting(select) {
 }
 
 // showBusy disables the controls that would ask the camera for something
-// while a photo is taken, by this page or another.
+// while a photo is taken or a JPEG made, by this page or another, and those
+// that would start another job.
 function showBusy() {
-  const now = taking || running !== "";
+  const now = taking || making || running !== "";
   // Disabling a control takes its focus away.
   if (now && !busy) {
     focused = document.activeElement === document.body ? null : document.activeElement;
+    fallback = making ? makeButton : takeButton;
   }
   const ended = busy && !now;
   busy = now;
@@ -343,6 +367,10 @@ function showBusy() {
   for (const button of question.querySelectorAll("button")) {
     button.disabled = busy;
   }
+  makeButton.disabled = busy || savedPhotos.size === 0;
+  for (const button of jpegQuestion.querySelectorAll("button")) {
+    button.disabled = busy;
+  }
   frame.classList.toggle("busy", busy);
   if (ended) {
     // The first frame after a photo can be of the whole view.
@@ -351,10 +379,10 @@ function showBusy() {
   }
 }
 
-// giveFocusBack puts the focus where it was before the photo, unless the user
-// has put it elsewhere. A control that has gone hands it to the button.
+// giveFocusBack puts the focus where it was before the job, unless the user
+// has put it elsewhere. A control that has gone hands it to the job's button.
 function giveFocusBack() {
-  const to = focused?.isConnected && focused.checkVisibility() ? focused : takeButton;
+  const to = focused?.isConnected && focused.checkVisibility() ? focused : fallback;
   if (focused && document.activeElement === document.body) {
     // Does nothing when the box has hidden.
     to.focus();
@@ -362,14 +390,14 @@ function giveFocusBack() {
   focused = null;
 }
 
-// showPhotoNote shows each text on a line of its own. A screen reader reads the
-// note out each time it is written.
-function showPhotoNote(...lines) {
-  const shown = Array.from(photoNote.children, (line) => line.textContent);
+// showNote shows each text on a line of its own in the note. A screen reader
+// reads the note out each time it is written.
+function showNote(note, ...lines) {
+  const shown = Array.from(note.children, (line) => line.textContent);
   if (lines.join("\n") === shown.join("\n")) {
     return;
   }
-  photoNote.replaceChildren(
+  note.replaceChildren(
     ...lines.map((text) => {
       const line = document.createElement("span");
       line.textContent = text;
@@ -379,14 +407,21 @@ function showPhotoNote(...lines) {
   );
 }
 
+// anotherJob says what another page's job is doing.
+function anotherJob(job) {
+  return job === "jpeg" ? "A JPEG is being made" : "A photo is being taken";
+}
+
 // setRunning takes the job that a status names.
 function setRunning(job) {
   // A paused page's note stays as it is.
-  if (job && !running && !taking && paused.hidden) {
-    showPhotoNote(anotherPhoto);
+  if (job && job !== running && !taking && !making && paused.hidden) {
+    showNote(photoNote, anotherJob(job));
   }
-  if (!job && photoNote.textContent === anotherPhoto) {
-    showPhotoNote();
+  // Either job's text, as a page that paused during one job keeps its text
+  // through the next.
+  if (!job && ["jpeg", "capture"].map(anotherJob).includes(photoNote.textContent)) {
+    showNote(photoNote);
   }
   running = job;
   showBusy();
@@ -398,7 +433,7 @@ async function takePhoto(request) {
   taking = true;
   showBusy();
   question.hidden = true;
-  showPhotoNote("Taking the photo");
+  showNote(photoNote, "Taking the photo");
   const { lines, body, sent } = await capture(request);
   // What a status said was about this photo, unless the answer names another.
   // Without a capture sent it may be about another page's.
@@ -406,9 +441,13 @@ async function takePhoto(request) {
     captures++;
     running = body?.running ?? "";
   }
+  // Before the controls come back, so the next press finds the photo listed.
+  if (body?.file) {
+    await readSavedPhotos();
+  }
   taking = false;
   showBusy();
-  showPhotoNote(...lines);
+  showNote(photoNote, ...lines);
   if (body?.exists) {
     asked = request;
     const jpeg = request.profile ? `a JPEG with the profile ${request.profile}` : "a plain JPEG";
@@ -481,6 +520,154 @@ function exposureLine(profile, stops) {
   return `${background} ${off} ${off > 1 ? "stops" : "stop"} too ${stops > 0 ? "dark" : "bright"}`;
 }
 
+// readSavedPhotos lists the saved photos in the dropdown. The chosen photo and
+// profile stay chosen while they can be.
+async function readSavedPhotos() {
+  let list;
+  try {
+    const response = await fetch("/api/photos");
+    list = await response.json();
+    if (!response.ok) {
+      showSavedLine(`The saved photos can't be read: ${list.error}`);
+      return;
+    }
+  } catch {
+    showSavedLine("The saved photos can't be read: coinbench stopped answering");
+    return;
+  }
+  savedFolder = list.folder;
+  savedPhotos = new Map(list.photos.map((entry) => [entry.file, entry]));
+  const chosen = savedPhoto.value;
+  const names = list.photos.map(({ file }) => file);
+  const shown = Array.from(savedPhoto.options, (option) => option.value).slice(1);
+  // An open dropdown is only touched when something has changed.
+  if (names.join("\n") !== shown.join("\n")) {
+    savedPhoto.replaceChildren(savedPhoto.options[0], ...names.map((file) => new Option(file, file)));
+  }
+  savedPhoto.value = savedPhotos.has(chosen) ? chosen : "";
+  fromRecord.disabled = !savedPhotos.get(savedPhoto.value)?.profile;
+  if (fromRecord.disabled && fromRecord.selected) {
+    jpegProfile.value = "";
+  }
+  showSavedLine(describePhoto(savedPhotos.get(savedPhoto.value)));
+  showBusy();
+}
+
+// A screen reader reads the line out each time it is written.
+function showSavedLine(text) {
+  if (savedLine.textContent !== text) {
+    savedLine.textContent = text;
+  }
+}
+
+// describePhoto says what a saved photo has.
+function describePhoto(entry) {
+  if (!entry) {
+    return savedPhotos.size === 0 ? `No saved photos in ${savedFolder}` : "";
+  }
+  if (entry.sameName) {
+    return `${nameList.format([entry.file, ...entry.sameName].sort())} have the same name. Move one away.`;
+  }
+  if (entry.recordError) {
+    return `Its photo record can't be read: ${entry.recordError}`;
+  }
+  if (!entry.profile) {
+    return entry.jpeg ? "A JPEG without a photo record. coinbench doesn't know what it was made with." : "No JPEG yet";
+  }
+  if (!entry.jpeg) {
+    return `No JPEG, only a photo record for the profile ${entry.profile}`;
+  }
+  // A profile can leave its JPEG level out.
+  if (entry.jpegLevel === undefined) {
+    return `JPEG made with the profile ${entry.profile}`;
+  }
+  return `JPEG made with the profile ${entry.profile}, background at ${entry.jpegLevel}`;
+}
+
+// choosePhoto chooses the profile for a photo that was just chosen: the copy in
+// its record if that loads, else the one kept. The brightness is for one JPEG.
+function choosePhoto() {
+  const entry = savedPhotos.get(savedPhoto.value);
+  fromRecord.disabled = !entry?.profile;
+  jpegProfile.value = entry?.profile ? fromRecord.value : kept;
+  jpegLevel.value = "";
+  showSavedLine(describePhoto(entry));
+}
+
+// jpegRequest returns what Make JPEG sends. Without a profile the server
+// uses the copy in the record, and without a level the profile's.
+function jpegRequest() {
+  return {
+    file: savedPhoto.value,
+    profile: fromRecord.selected ? undefined : jpegProfile.value,
+    jpegLevel: jpegLevel.value === "" ? undefined : jpegLevel.valueAsNumber,
+  };
+}
+
+async function makeJPEG(request) {
+  making = true;
+  showBusy();
+  jpegQuestion.hidden = true;
+  showNote(savedNote, "Making the JPEG");
+  const { lines, body } = await sendJPEG(request);
+  captures++;
+  running = body?.running ?? "";
+  // Whatever the answer, as the folder may have changed.
+  await readSavedPhotos();
+  making = false;
+  showBusy();
+  showNote(savedNote, ...lines);
+  if (body?.exists) {
+    askReplace(request, body.exists);
+  }
+}
+
+// sendJPEG returns the note's lines for what became of the JPEG, and the
+// server's answer if there is one.
+async function sendJPEG(request) {
+  try {
+    const response = await fetch("/api/jpegs", {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+    const body = await response.json();
+    if (!response.ok) {
+      return { lines: body.exists ? [] : [`Not made: ${body.error}`], body };
+    }
+    const { file, jpeg, folder, profile, jpegLevel, exposureError, large, recordError } = body;
+    const made = [`Made ${jpeg} from ${file} in ${folder}, background at ${jpegLevel}`, exposureLine(profile, exposureError)];
+    if (large) {
+      made.push("Warning: that is a lot. The profile may not match how this photo was taken.");
+    }
+    if (recordError) {
+      made.push(`No photo record: ${recordError}`);
+    }
+    return { lines: made, body };
+  } catch {
+    return { lines: ["coinbench stopped answering. The JPEG may still have been made."] };
+  }
+}
+
+// askReplace asks whether to replace the file that is there, and names what
+// would be lost.
+function askReplace(request, exists) {
+  askedJPEG = request;
+  const entry = savedPhotos.get(request.file);
+  const name = request.profile ?? entry?.profile;
+  const made = request.jpegLevel === undefined ? `the profile ${name}` : `the profile ${name}, background at ${request.jpegLevel}`;
+  let text = `${exists} is already there. Replace it with a JPEG made with ${made}?`;
+  if (exists.endsWith(".json")) {
+    text = `${exists}, a photo record without its JPEG, is already there. Replace it and make a JPEG with ${made}?`;
+  } else if (entry?.recordError) {
+    text += " Its photo record can't be read. It is replaced too.";
+  } else if (!entry?.profile) {
+    text += " It has no photo record, so coinbench can't make the old one again.";
+  }
+  document.getElementById("jpeg-question-text").textContent = text;
+  jpegQuestion.hidden = false;
+  jpegKeep.focus();
+}
+
 // readProfiles replaces the copies of the profiles with what the list says.
 // Only the first list fills the dropdown, so an open one is never disturbed.
 // Photos work without it.
@@ -523,14 +710,17 @@ function cantReadProfiles(reason) {
   showRegion();
 }
 
-// addOption adds a profile to the dropdown in its place, unless it is there.
+// addOption adds a profile to both dropdowns in its place among the profiles,
+// unless it is there.
 function addOption(name) {
-  const options = Array.from(profile.options);
-  if (options.some((option) => option.value === name)) {
-    return;
+  for (const select of [profile, jpegProfile]) {
+    const options = Array.from(select.options);
+    if (options.some((option) => option.value === name)) {
+      continue;
+    }
+    const next = options.find((option) => option.value > name && option !== fromRecord);
+    select.add(new Option(name, name), next);
   }
-  const next = options.find((option) => option.value > name);
-  profile.add(new Option(name, name), next);
 }
 
 // createProfile makes a profile with the camera's settings, and returns what the
@@ -576,8 +766,14 @@ async function deleteProfile() {
     return "coinbench stopped answering. The profile may still have been deleted.";
   }
   profiles.delete(name);
-  // Without its option the dropdown goes back to "None".
-  Array.from(profile.options).find((option) => option.value === name)?.remove();
+  // Without its option a dropdown goes back to its first choice.
+  for (const select of [profile, jpegProfile]) {
+    Array.from(select.options).find((option) => option.value === name)?.remove();
+  }
+  if (kept === name) {
+    kept = "";
+  }
+  jpegQuestion.hidden = true;
   profileChanged();
   showDiffers();
   profile.focus();
@@ -760,13 +956,16 @@ async function update() {
     if (!watched) {
       exposure.hidden = true;
       magnify.hidden = true;
-    } else if (busy) {
-      // During a photo each read of the camera would wait for it, and fail.
-      // The list of profiles asks the camera nothing.
-      await readProfiles();
-    } else {
-      await Promise.all([readSettings(), readView(), readProfiles()]);
     }
+    // During a photo each read of the camera would wait for it, and fail. The
+    // lists ask the camera nothing. The photos are listed when their box shows.
+    const reads = watched && !busy ? [readSettings(), readView()] : [];
+    reads.push(readProfiles());
+    if (savedBox.hidden) {
+      savedBox.hidden = false;
+      reads.push(readSavedPhotos());
+    }
+    await Promise.all(reads);
   } catch {
     camera.textContent = "coinbench is not running";
     hideLive();
@@ -774,6 +973,8 @@ async function update() {
     magnify.hidden = true;
     profileBox.hidden = true;
     photo.hidden = true;
+    savedBox.hidden = true;
+    jpegQuestion.hidden = true;
     setRunning("");
   }
   setTimeout(update, 1000);
@@ -850,8 +1051,8 @@ profile.addEventListener("change", () => {
 setButton.addEventListener("click", setProfile);
 
 // A held Enter on another button can move the focus to one of these. It takes no
-// photo, and makes and deletes no profile.
-for (const element of [takeButton, profileBox]) {
+// photo, makes and deletes no profile, and makes no JPEG.
+for (const element of [takeButton, profileBox, savedBox]) {
   element.addEventListener("keydown", (event) => {
     if (event.repeat && event.key === "Enter") {
       event.preventDefault();
@@ -896,6 +1097,46 @@ document.getElementById("replace").addEventListener("click", () => {
 document.getElementById("keep").addEventListener("click", () => {
   question.hidden = true;
   takeButton.focus();
+});
+
+savedForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  // Emptied first, so a screen reader reads the same answer out again.
+  showNote(savedNote);
+  if (savedPhoto.value === "") {
+    showNote(savedNote, "Not made: choose a photo first");
+  } else if (jpegProfile.value === "") {
+    showNote(savedNote, "Not made: choose a profile first");
+  } else {
+    makeJPEG(jpegRequest());
+  }
+});
+
+// The question is about the photo, the profile and the brightness of its JPEG.
+savedForm.addEventListener("input", () => {
+  jpegQuestion.hidden = true;
+});
+
+savedPhoto.addEventListener("change", choosePhoto);
+
+jpegProfile.addEventListener("change", () => {
+  if (!fromRecord.selected) {
+    kept = jpegProfile.value;
+  }
+});
+
+document.getElementById("jpeg-replace").addEventListener("click", () => {
+  makeJPEG({ ...askedJPEG, replace: true });
+});
+
+// A wheel turn over the focused field would change the brightness, as if typed.
+jpegLevel.addEventListener("wheel", () => {
+  jpegLevel.blur();
+});
+
+jpegKeep.addEventListener("click", () => {
+  jpegQuestion.hidden = true;
+  makeButton.focus();
 });
 
 // Pointer events come from a mouse and from a touch screen. A screen reader
