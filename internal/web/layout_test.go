@@ -251,3 +251,51 @@ func TestLongFileNameFits(t *testing.T) {
 		}
 	}
 }
+
+// The group "Sampling region" fits in the box beside the picture and in a
+// narrow window, with two fields to a line and the result open.
+func TestRegionGroupFits(t *testing.T) {
+	t.Parallel()
+	p, _, _ := selectPage(t, stepRight(0.5))
+	p.click("set-region")
+	p.typeField("region-x", "15")
+	p.nudge("Shutter darker")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	for _, size := range []struct{ width, height int }{
+		{1826, 965},
+		{360, 800},
+	} {
+		p.resize(size.width, size.height)
+		wide := p.js(`(() => {
+			const { right } = document.getElementById("controls").getBoundingClientRect();
+			return ["profiles", "set-region", "region-group", "region-hint", "region-fields", "region-x", "region-y", "region-w", "region-h",
+				"measure", "region-values", "save-region", "cancel-region"].filter((id) => {
+				const element = document.getElementById(id);
+				if (id === "set-region") {
+					return element.checkVisibility();
+				}
+				return !element.checkVisibility() || element.getBoundingClientRect().right > right || element.scrollWidth > element.clientWidth && element.clientWidth > 0;
+			}).join();
+		})()`)
+		if wide != `""` {
+			t.Errorf("at %v these don't show, don't fit or show while selecting: %s", size, wide)
+		}
+		if got := p.js(`document.documentElement.scrollWidth <= innerWidth`); got != "true" {
+			t.Errorf("at %v the page is wider than its window", size)
+		}
+		// Two fields to a line, and the buttons below them, each on a line of its own.
+		x, y, w, h := p.box("region-x"), p.box("region-y"), p.box("region-w"), p.box("region-h")
+		if y.Y != x.Y || h.Y != w.Y || w.Y < x.Y+x.Height || y.X <= x.X+x.Width || w.X != x.X {
+			t.Errorf("at %v the fields are at %+v, %+v, %+v and %+v, want Left and Top on one line, Width and Height below them", size, x, y, w, h)
+		}
+		above := h
+		for _, id := range []string{"measure", "region-values", "save-region", "cancel-region"} {
+			box := p.box(id)
+			if box.Y < above.Y+above.Height {
+				t.Errorf("at %v %s starts at %v, want it below %v", size, id, box.Y, above.Y+above.Height)
+			}
+			above = box
+		}
+	}
+}
