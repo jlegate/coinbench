@@ -701,7 +701,7 @@ func TestInterruptDuringAPhoto(t *testing.T) {
 	time.Sleep(time.Until(sent.Add(time.Second)))
 	interrupted := time.Now()
 	c.signal(t, syscall.SIGINT)
-	if line := c.line(t); line != "coinbench: waiting for the photo, then closing the camera" {
+	if line := c.line(t); line != "coinbench: finishing what is running, then closing the camera" {
 		t.Fatalf("printed %q, want it to wait for the photo", line)
 	}
 	if took := time.Since(interrupted); took > 2*time.Second {
@@ -745,7 +745,7 @@ func TestInterruptDuringAStuckPhoto(t *testing.T) {
 
 	first := time.Now()
 	c.signal(t, syscall.SIGINT)
-	if line := c.line(t); line != "coinbench: waiting for the photo, then closing the camera" {
+	if line := c.line(t); line != "coinbench: finishing what is running, then closing the camera" {
 		t.Fatalf("printed %q, want it to wait for the photo", line)
 	}
 	c.signal(t, syscall.SIGINT)

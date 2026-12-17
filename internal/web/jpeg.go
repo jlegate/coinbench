@@ -25,9 +25,10 @@ type madeJPEG struct {
 	whiteBalance string                // only for a plain JPEG
 }
 
-// makeJPEG makes a JPEG from a RAW file, corrected with p. Without p it is a
-// plain one. On an error there is no data, but there can be a correction.
-func makeJPEG(data []byte, p *profile.Profile) (madeJPEG, error) {
+// makeJPEG makes a JPEG from a RAW file, corrected with p and adjust, in stops.
+// Without p it is a plain one, and adjust is not used. On an error there is no
+// data, but there can be a correction.
+func makeJPEG(data []byte, p *profile.Profile, adjust float64) (madeJPEG, error) {
 	image, err := raw.Decode(data)
 	if err != nil {
 		return madeJPEG{}, fmt.Errorf("the photo can't be read as a RAW file: %w", err)
@@ -41,7 +42,7 @@ func makeJPEG(data []byte, p *profile.Profile) (madeJPEG, error) {
 	if err != nil {
 		return madeJPEG{}, err
 	}
-	c, err := calibrate.Correct(*p, calibrate.Measurement(m), 0)
+	c, err := calibrate.Correct(*p, calibrate.Measurement(m), adjust)
 	if err != nil {
 		return madeJPEG{}, err
 	}

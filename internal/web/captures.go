@@ -26,6 +26,7 @@ const (
 	maxBaseLength = 240
 
 	captureJob = "capture"
+	jpegJob    = "jpeg"
 
 	// The file that writable() saves and removes again.
 	checkFile = ".coinbench-check"
@@ -74,20 +75,40 @@ type difference struct {
 	Profile string         `json:"profile"`
 }
 
-// captureFailure is the answer to a capture that saved nothing.
+// captureFailure is the answer to a capture or a JPEG job that saved nothing.
 type captureFailure struct {
 	code  int
 	Error string `json:"error"`
 	// Running is the job that has the slot.
 	Running string `json:"running,omitempty"`
-	// Exists is the photo that is there already.
+	// Exists is the file that is there already.
 	Exists string `json:"exists,omitempty"`
+	// The rest is only for a JPEG job.
+	SameName      []string `json:"sameName,omitempty"`
+	Clipped       bool     `json:"clipped,omitempty"`
+	ExposureError *float64 `json:"exposureError,omitempty"`
 }
 
 func failed(code int, err error) *captureFailure {
 	return &captureFailure{
 		code:  code,
 		Error: err.Error(),
+	}
+}
+
+// busy is the answer when the job running has the slot.
+func busy(running string) *captureFailure {
+	text := "a " + running + " job is running"
+	switch running {
+	case captureJob:
+		text = "a photo is being taken"
+	case jpegJob:
+		text = "a JPEG is being made"
+	}
+	return &captureFailure{
+		code:    http.StatusConflict,
+		Error:   text,
+		Running: running,
 	}
 }
 
@@ -142,11 +163,7 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *profile.Profile) (captureResponse, *captureFailure) {
 	running, ok := s.begin(captureJob)
 	if !ok {
-		return captureResponse{}, &captureFailure{
-			code:    http.StatusConflict,
-			Error:   "a photo is being taken",
-			Running: running,
-		}
+		return captureResponse{}, busy(running)
 	}
 	defer s.end()
 
@@ -274,7 +291,7 @@ func (s *Server) addJPEG(saved *captureResponse, base string, photo []byte, repl
 		return
 	}
 
-	made, err := makeJPEG(photo, p)
+	made, err := makeJPEG(photo, p, 0)
 	if made.correction != nil {
 		stops := made.correction.Error
 		saved.ExposureError = &stops

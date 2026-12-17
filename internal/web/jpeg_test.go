@@ -103,7 +103,7 @@ func TestMakeJPEG(t *testing.T) {
 		{"too dark", testPhoto(0.1, 0.1, 0.1), testProfile(), [3]float64{0.8, 0.8, 0.8}, 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			made, err := makeJPEG(tt.photo.DNG(), &tt.profile)
+			made, err := makeJPEG(tt.photo.DNG(), &tt.profile, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,7 +114,7 @@ func TestMakeJPEG(t *testing.T) {
 			if made.whiteBalance != "" {
 				t.Errorf("the white balance is from %q, want none named", made.whiteBalance)
 			}
-			again, err := makeJPEG(tt.photo.DNG(), &tt.profile)
+			again, err := makeJPEG(tt.photo.DNG(), &tt.profile, 0)
 			if err != nil || !bytes.Equal(again.data, made.data) {
 				t.Errorf("a second JPEG differs, %v", err)
 			}
@@ -136,7 +136,7 @@ func TestMakePlainJPEG(t *testing.T) {
 		{"no white balance", noBalancePhoto(0.2, 0.4, 0.25), [3]float64{0.324, 0.648, 0.405}, "none"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			made, err := makeJPEG(tt.photo.DNG(), nil)
+			made, err := makeJPEG(tt.photo.DNG(), nil, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -180,7 +180,7 @@ func TestMakeJPEGErrors(t *testing.T) {
 		{"a huge gain", testPhoto(0.002, 0.002, 0.002).DNG(), &far, nil, "from 0.01 to 100", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			made, err := makeJPEG(tt.data, tt.profile)
+			made, err := makeJPEG(tt.data, tt.profile, 0)
 			if err == nil {
 				t.Fatal("got no error")
 			}
@@ -196,7 +196,7 @@ func TestMakeJPEGErrors(t *testing.T) {
 		})
 	}
 	for name, data := range map[string][]byte{"clipped": clipped, "black": black} {
-		if made, err := makeJPEG(data, nil); err != nil || len(made.data) == 0 {
+		if made, err := makeJPEG(data, nil, 0); err != nil || len(made.data) == 0 {
 			t.Errorf("plain and %s: got %d bytes, %v, want a JPEG", name, len(made.data), err)
 		}
 	}

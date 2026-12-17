@@ -84,10 +84,10 @@ func run(args []string, open func() (camera.Camera, error)) int {
 	server := web.New(sess, folder, profile.Store{Dir: profiles}, err)
 
 	// Serve() can take a few seconds to return after Ctrl-C, or up to
-	// jobGrace during a photo.
+	// jobGrace during a photo or a JPEG.
 	closing := sync.OnceFunc(func() {
 		if server.Running() != "" {
-			fmt.Fprintln(os.Stderr, "coinbench: waiting for the photo, then closing the camera")
+			fmt.Fprintln(os.Stderr, "coinbench: finishing what is running, then closing the camera")
 			return
 		}
 		fmt.Fprintln(os.Stderr, "coinbench: closing the camera")

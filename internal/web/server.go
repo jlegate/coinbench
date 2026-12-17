@@ -33,7 +33,7 @@ type Server struct {
 	profiles    profile.Store
 	profilesErr error // why profiles can't be used, or nil
 
-	// The long job that runs, such as a capture, one at a time. jobDone is
+	// The long job that runs, a capture or a JPEG, one at a time. jobDone is
 	// closed when it ends.
 	jobMu   sync.Mutex
 	job     string
@@ -116,6 +116,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/profiles", s.listProfiles)
 	mux.HandleFunc("POST /api/profiles", s.createProfile)
 	mux.HandleFunc("DELETE /api/profiles/{name}", s.deleteProfile)
+	mux.HandleFunc("GET /api/photos", s.listPhotos)
+	mux.HandleFunc("POST /api/jpegs", s.createJPEG)
 	mux.HandleFunc("GET /live.mjpg", s.live)
 	mux.HandleFunc("GET /api/sharpness", s.sharpness)
 	return mux
