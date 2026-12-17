@@ -75,7 +75,8 @@ type difference struct {
 	Profile string         `json:"profile"`
 }
 
-// captureFailure is the answer to a capture or a JPEG job that saved nothing.
+// captureFailure is the answer to a capture, a measurement or a JPEG job that
+// saved nothing.
 type captureFailure struct {
 	code  int
 	Error string `json:"error"`
@@ -140,12 +141,12 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 	}
 	var p *profile.Profile
 	if req.Profile != "" {
-		var code int
-		p, code, err = s.loadProfile(req.Profile)
+		loaded, code, err := s.loadProfile(req.Profile)
 		if err != nil {
 			writeError(w, code, err)
 			return
 		}
+		p = &loaded
 	}
 	// Answered after takePhoto() has freed the slot, so that the next
 	// capture and status after the answer find it free.
@@ -184,23 +185,9 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 		}
 	}
 
-	var photo camera.Photo
-	var differs []difference
-	err := s.do(ctx, func(cam camera.Camera) error {
-		// In the same call as the photo, so that nothing changes a setting in between.
-		if p != nil {
-			differs = differences(cam, *p)
-		}
-		var err error
-		photo, err = cam.TakePhoto()
-		return err
-	})
-	// The photo never started.
-	if errors.Is(err, context.Canceled) {
-		return captureResponse{}, failed(http.StatusServiceUnavailable, errors.New("coinbench is stopping"))
-	}
-	if err != nil {
-		return captureResponse{}, failed(errorCode(err), err)
+	photo, differs, failure := s.shoot(ctx, p)
+	if failure != nil {
+		return captureResponse{}, failure
 	}
 
 	// A camera may name its file without an extension.
@@ -209,7 +196,7 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 		ext = "raw"
 	}
 	name := base + "." + ext
-	err = output.Save(s.out, name, photo.Data, replace)
+	err := output.Save(s.out, name, photo.Data, replace)
 	// With replace, this is a folder of that name.
 	if !replace && errors.Is(err, fs.ErrExist) {
 		return captureResponse{}, alreadyThere(name)
@@ -225,6 +212,30 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 	}
 	s.addJPEG(&saved, base, photo.Data, replace, p)
 	return saved, nil
+}
+
+// shoot takes a photo with the camera's settings as they are. With p it also
+// returns the settings that differ from p's. p can be nil.
+func (s *Server) shoot(ctx context.Context, p *profile.Profile) (camera.Photo, []difference, *captureFailure) {
+	var photo camera.Photo
+	var differs []difference
+	err := s.do(ctx, func(cam camera.Camera) error {
+		// In the same call as the photo, so that nothing changes a setting in between.
+		if p != nil {
+			differs = differences(cam, *p)
+		}
+		var err error
+		photo, err = cam.TakePhoto()
+		return err
+	})
+	// The photo never started.
+	if errors.Is(err, context.Canceled) {
+		return camera.Photo{}, nil, failed(http.StatusServiceUnavailable, errors.New("coinbench is stopping"))
+	}
+	if err != nil {
+		return camera.Photo{}, nil, failed(errorCode(err), err)
+	}
+	return photo, differs, nil
 }
 
 // differences compares the camera's settings with those that p has. It stops at

@@ -318,11 +318,7 @@ func (s *Server) jpegFromPhoto(req jpegRequest, base string) (jpegResponse, *cap
 // photo's record. On an error it also returns the status code for it.
 func (s *Server) jpegProfile(name string, photo savedPhoto) (profile.Profile, int, error) {
 	if name != "" {
-		p, code, err := s.loadProfile(name)
-		if err != nil {
-			return profile.Profile{}, code, err
-		}
-		return *p, 0, nil
+		return s.loadProfile(name)
 	}
 	if !photo.recordFile {
 		return profile.Profile{}, http.StatusBadRequest, errors.New("this photo has no photo record, so choose a profile")

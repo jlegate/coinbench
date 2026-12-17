@@ -12,8 +12,8 @@ import (
 // MaxAdjust is the largest adjustment for a coin either way, in stops.
 const MaxAdjust = 3
 
-// minLevel is 10 stops below clipping. A lens cap is darker, a background isn't.
-const minLevel = 1.0 / 1024
+// MinLevel is 10 stops below clipping. A lens cap is darker, a background isn't.
+const MinLevel = 1.0 / 1024
 
 var (
 	ErrClipped = errors.New("the sampling region is clipped")
@@ -47,7 +47,7 @@ func Correct(p profile.Profile, m Measurement, adjust float64) (Correction, erro
 	if m.Clipped > 0 || max(m.R, m.G, m.B) >= 1 {
 		return Correction{}, ErrClipped
 	}
-	if min(m.R, m.G, m.B) < minLevel {
+	if min(m.R, m.G, m.B) < MinLevel {
 		return Correction{}, ErrTooDark
 	}
 
