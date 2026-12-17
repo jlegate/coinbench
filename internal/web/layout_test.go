@@ -4,6 +4,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/jlegate/coinbench/internal/record"
 )
 
 // resize gives the page's window this size.
@@ -195,5 +197,57 @@ func TestWideWindowKeepsHiddenBoxesHidden(t *testing.T) {
 	p.js(`document.getElementById("exposure").hidden = true`)
 	if got := p.js(`document.getElementById("exposure").checkVisibility()`); got != "false" {
 		t.Error("the hidden exposure box shows")
+	}
+	if got := p.js(`jpegQuestion.checkVisibility()`); got != "false" {
+		t.Error("the hidden question about a JPEG shows")
+	}
+}
+
+// Without a camera, so the box "Saved photos" is the only one.
+func TestLongFileNameFits(t *testing.T) {
+	t.Parallel()
+	ts := savedServer(t, nil)
+	long := testProfile()
+	long.Name = strings.Repeat("longname", 25)
+	ts.saveProfile(t, long)
+	file := long.Name + "-obverse.dng"
+	writeDNG(t, ts.dir, file)
+	writeFile(t, ts.dir, long.Name+"-obverse.jpg", "old JPEG")
+	// So the line under Photo names the profile.
+	saveRecord(t, ts.dir, long.Name+"-obverse", record.Record{Profile: long})
+	p := openPage(t, ts)
+	p.pick("saved-photo", file)
+	p.pick("jpeg-profile", long.Name)
+	p.click("make-jpeg")
+	waitFor(t, "the question", func() bool { return p.jpegQuestion() != "" })
+	p.js(`showNote(savedNote, "Made ` + long.Name + `.jpg from ` + file + `")`)
+	rows := []string{"saved-photo", "saved-line", "jpeg-profile", "jpeg-level", "jpeg-level-hint", "make-jpeg", "jpeg-question-text", "jpeg-replace"}
+	for _, size := range []struct{ width, height int }{
+		{1826, 965},
+		{400, 800},
+	} {
+		p.resize(size.width, size.height)
+		wide := p.js(`(() => {
+			const { right } = document.getElementById("controls").getBoundingClientRect();
+			return ["saved", "saved-photo", "saved-line", "jpeg-profile", "jpeg-question-text", "saved-note"].filter((id) => {
+				const element = document.getElementById(id);
+				return !element.checkVisibility() || element.getBoundingClientRect().right > right || element.scrollWidth > element.clientWidth && element.clientWidth > 0;
+			}).join();
+		})()`)
+		if wide != `""` {
+			t.Errorf("at %v these don't show or don't fit: %s", size, wide)
+		}
+		if got := p.js(`document.documentElement.scrollWidth <= innerWidth`); got != "true" {
+			t.Errorf("at %v the page is wider than its window", size)
+		}
+		// Each control is below the one before it.
+		above := p.box("saved-photo")
+		for _, id := range rows[1:] {
+			box := p.box(id)
+			if box.Y < above.Y+above.Height {
+				t.Errorf("at %v %s starts at %v, want it below %v", size, id, box.Y, above.Y+above.Height)
+			}
+			above = box
+		}
 	}
 }
