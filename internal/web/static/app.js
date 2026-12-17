@@ -28,6 +28,21 @@ const deleteButton = document.getElementById("delete-profile");
 const deleteQuestion = document.getElementById("delete-question");
 const keepProfile = document.getElementById("keep-profile");
 const regionText = document.getElementById("region-text");
+const regionButton = document.getElementById("set-region");
+const regionGroup = document.getElementById("region-group");
+// The draft, in percent of the frame, by the key that the request has.
+const regionFields = {
+  x: document.getElementById("region-x"),
+  y: document.getElementById("region-y"),
+  w: document.getElementById("region-w"),
+  h: document.getElementById("region-h"),
+};
+const measureButton = document.getElementById("measure");
+const regionResult = document.getElementById("region-result");
+const regionValues = document.getElementById("region-values");
+const saveButton = document.getElementById("save-region");
+const regionQuestion = document.getElementById("region-question");
+const keepRegionButton = document.getElementById("keep-region");
 const newName = document.getElementById("new-name");
 const createButton = document.getElementById("create");
 const takeButton = document.getElementById("take-photo");
@@ -112,6 +127,32 @@ let savedPhotos = new Map();
 let kept = "";
 // The JPEG that the question asks about.
 let askedJPEG;
+// Whether a sampling region is being selected. A click on the picture doesn't
+// magnify then.
+let selecting = false;
+// A drag on the picture, while it goes on: where it started in the frame and
+// on the screen, where it is, the furthest it has gone on the screen, and
+// whether it draws.
+let drag = null;
+// The small drag that the question asks about.
+let askedDrag;
+// A press that moves less than this, in CSS pixels, is a click.
+const clickMove = 5;
+// The most the picture can be magnified, counting the page's own enlargement,
+// for a drag to draw. More, and the smallest sampling region fills much of it.
+const drawZoom = 8;
+// The smallest sampling region each way that coinbench measures, in percent of the frame.
+const minRegion = 2;
+// Whether the last press on the picture was made while selecting. Its click is ignored.
+let pressedToSelect = false;
+// Whether this page's measurement is on its way.
+let measuring = false;
+// The measurement of the draft that passed, with the profile's name. Only it can be saved.
+let measured = null;
+// Whether a save of a sampling region is on its way.
+let savingRegion = false;
+// Counts the saved sampling regions. A list asked for before the newest can have the old one.
+let regionSaves = 0;
 
 async function readStatus() {
   const response = await fetch(`/api/status?stream=${stream}`);
@@ -349,7 +390,7 @@ async function sendSetting(select) {
 // while a photo is taken or a JPEG made, by this page or another, and those
 // that would start another job.
 function showBusy() {
-  const now = taking || making || running !== "";
+  const now = taking || making || measuring || running !== "";
   // Disabling a control takes its focus away.
   if (now && !busy) {
     focused = document.activeElement === document.body ? null : document.activeElement;
@@ -371,6 +412,13 @@ function showBusy() {
   for (const button of jpegQuestion.querySelectorAll("button")) {
     button.disabled = busy;
   }
+  measureButton.disabled = busy;
+  // Nothing can change what this page's measurement asked, so its answer
+  // belongs to the profile and the draft on the screen. After focused is
+  // recorded, and before the focus is given back.
+  regionGroup.disabled = measuring;
+  profile.disabled = measuring;
+  deleteButton.disabled = measuring || profile.value === "";
   frame.classList.toggle("busy", busy);
   if (ended) {
     // The first frame after a photo can be of the whole view.
@@ -415,7 +463,7 @@ function anotherJob(job) {
 // setRunning takes the job that a status names.
 function setRunning(job) {
   // A paused page's note stays as it is.
-  if (job && job !== running && !taking && !making && paused.hidden) {
+  if (job && job !== running && !taking && !making && !measuring && paused.hidden) {
     showNote(photoNote, anotherJob(job));
   }
   // Either job's text, as a page that paused during one job keeps its text
@@ -483,11 +531,9 @@ async function capture(request) {
 // without a JPEG.
 function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpegError, recordError, whiteBalance, profile, differs = [] }) {
   const lines = [`Saved ${jpeg ? `${file} and ${jpeg}` : file} in ${folder}`];
-  for (const { setting, camera: had, profile: wanted } of differs) {
-    lines.push(`Taken with ${setting === "iso" ? "ISO" : setting} ${had}, but ${profile} uses ${wanted}.`);
-  }
+  lines.push(...differs.map((differ) => takenWith(profile, differ)));
   if (af) {
-    lines.push("Warning: the lens is on AF, so the camera may have refocused. Set it to MF.");
+    lines.push(afWarning);
   }
   if (exposureError !== undefined) {
     lines.push(exposureLine(profile, exposureError));
@@ -508,6 +554,13 @@ function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpe
     lines.push(`No photo record: ${recordError}`);
   }
   return lines;
+}
+
+const afWarning = "Warning: the lens is on AF, so the camera may have refocused. Set it to MF.";
+
+// takenWith says that a photo had another setting than the profile.
+function takenWith(profile, { setting, camera: had, profile: wanted }) {
+  return `Taken with ${setting === "iso" ? "ISO" : setting} ${had}, but ${profile} uses ${wanted}.`;
 }
 
 // stops is over 0 when the photo is too dark.
@@ -672,6 +725,7 @@ function askReplace(request, exists) {
 // Only the first list fills the dropdown, so an open one is never disturbed.
 // Photos work without it.
 async function readProfiles() {
+  const saves = regionSaves;
   let read;
   try {
     const response = await fetch("/api/profiles");
@@ -683,6 +737,10 @@ async function readProfiles() {
     read = new Map(body.profiles.map((item) => [item.name, item]));
   } catch {
     cantReadProfiles("the list of profiles could not be read");
+    return;
+  }
+  // It could put the old region back for a second.
+  if (saves !== regionSaves) {
     return;
   }
   profiles = read;
@@ -780,21 +838,25 @@ async function deleteProfile() {
   return `Deleted the profile ${name}`;
 }
 
-// profileChanged closes the questions, which are about the profile that was chosen.
+// profileChanged closes the questions and ends selecting, which are about the
+// profile that was chosen.
 function profileChanged() {
   question.hidden = true;
   deleteQuestion.hidden = true;
   deleteButton.disabled = profile.value === "";
-  showRegion();
+  regionButton.disabled = profile.value === "";
+  setSelecting(false);
 }
 
-// showRegion outlines the chosen profile's sampling region on the picture, in
-// the part of the frame that the picture shows. The picture's box clips it, and
-// has no height without the picture. The line in the box says the same in words.
+// showRegion outlines on the picture the draft while selecting, and the chosen
+// profile's sampling region otherwise, in the part of the frame that the picture
+// shows. The picture's box clips it, and has no height without the picture. The
+// line in the box says what the profile's file has, in words.
 function showRegion() {
   const chosen = profiles.get(profile.value);
-  const region = chosen?.samplingRegion;
-  regionOutline.hidden = !region || unlisted !== "" || !view;
+  const region = outlined();
+  regionOutline.hidden = !region || !view;
+  regionOutline.classList.toggle("draft", selecting);
   if (!regionOutline.hidden) {
     const shown = shownPart();
     const percent = (n) => `${n * 100}%`;
@@ -824,9 +886,254 @@ function describeRegion(chosen) {
   if (!chosen.samplingRegion) {
     return "No sampling region yet.";
   }
-  const { x, y, w, h } = chosen.samplingRegion;
-  const percent = (n) => `${Number((n * 100).toFixed(1))}%`;
-  return `Sampling region: left ${percent(x)}, top ${percent(y)}, width ${percent(w)}, height ${percent(h)} of the frame.`;
+  // As the fields show it.
+  const { x, y, w, h } = inTenths(...corners(chosen.samplingRegion));
+  return `Sampling region: left ${x}%, top ${y}%, width ${w}%, height ${h}% of the frame.`;
+}
+
+// outlined returns the region that the outline shows: the draft while
+// selecting, if it is a rectangle, and the chosen profile's otherwise.
+function outlined() {
+  if (selecting) {
+    const region = draft();
+    return region?.w > 0 && region.h > 0 ? region : undefined;
+  }
+  return unlisted === "" ? profiles.get(profile.value)?.samplingRegion : undefined;
+}
+
+// draft returns the region in the fields, in fractions of the frame, or
+// undefined while a field is empty.
+function draft() {
+  const fields = Object.entries(regionFields);
+  if (fields.some(([, field]) => field.value === "")) {
+    return undefined;
+  }
+  return Object.fromEntries(fields.map(([key, field]) => [key, field.valueAsNumber / 100]));
+}
+
+// setSelecting starts or ends selecting. Either way the draft has no
+// measurement, and no drag goes on.
+function setSelecting(on) {
+  selecting = on;
+  regionGroup.hidden = !on;
+  regionButton.hidden = on;
+  document.body.classList.toggle("selecting", on);
+  drag = null;
+  dropMeasurement();
+  showRegion();
+}
+
+// dropMeasurement also closes the question, which is about the measurement.
+function dropMeasurement() {
+  measured = null;
+  regionResult.hidden = true;
+  regionQuestion.hidden = true;
+}
+
+// draftChanged outlines the new draft. A measurement of the old one can't be saved.
+function draftChanged() {
+  if (measured) {
+    dropMeasurement();
+    showProfileNote("The rectangle has changed. Measure again.");
+  }
+  showRegion();
+}
+
+// showProfileNote writes the note below the box. It is emptied first, so a
+// screen reader reads the same text out again.
+function showProfileNote(text) {
+  profileNote.textContent = "";
+  profileNote.textContent = text;
+}
+
+// startSelecting starts with the profile's sampling region in the fields.
+function startSelecting() {
+  const chosen = profiles.get(profile.value);
+  const problem = chosen ? chosen.error : "its file is gone";
+  if (problem) {
+    showProfileNote(`Not started: this profile can't be used: ${problem}`);
+    return;
+  }
+  const saved = chosen.samplingRegion;
+  for (const field of Object.values(regionFields)) {
+    field.value = "";
+  }
+  if (saved) {
+    fill(...corners(saved));
+  }
+  setSelecting(true);
+  regionFields.x.focus();
+}
+
+function cancelSelecting() {
+  setSelecting(false);
+  regionButton.focus();
+}
+
+// keepRegion closes the question and leaves the draft and its measurement.
+function keepRegion() {
+  regionQuestion.hidden = true;
+  saveButton.focus();
+}
+
+// inTenths returns the rectangle between two corners in percent of the frame,
+// with one decimal. Both edges are rounded, so left and width never add up to
+// more than 100.
+function inTenths(from, to) {
+  const tenths = (n) => Math.round(n * 1000);
+  const left = tenths(Math.min(from.x, to.x));
+  const right = tenths(Math.max(from.x, to.x));
+  const top = tenths(Math.min(from.y, to.y));
+  const bottom = tenths(Math.max(from.y, to.y));
+  return { x: left / 10, y: top / 10, w: (right - left) / 10, h: (bottom - top) / 10 };
+}
+
+// corners returns the two corners of a region.
+function corners({ x, y, w, h }) {
+  return [{ x, y }, { x: x + w, y: y + h }];
+}
+
+// fill puts the rectangle between two corners in the fields.
+function fill(from, to) {
+  const rounded = inTenths(from, to);
+  for (const [key, field] of Object.entries(regionFields)) {
+    field.value = rounded[key];
+  }
+}
+
+// measureRegion measures the draft as the profile's new sampling region. It
+// saves nothing. A measurement that passed can be saved until the draft changes.
+async function measureRegion() {
+  deleteQuestion.hidden = true;
+  dropMeasurement();
+  const region = draft();
+  if (!region) {
+    showProfileNote("Not measured: drag a rectangle on the picture, or fill in all four numbers.");
+    return;
+  }
+  const name = profile.value;
+  measuring = true;
+  // A drag that goes on draws nothing after the answer either.
+  drag = null;
+  showBusy();
+  showProfileNote("Measuring the background");
+  const { note, body, sent } = await sendMeasurement(name, region);
+  // As for a photo: what a status said was about this measurement.
+  if (sent) {
+    captures++;
+    running = body?.running ?? "";
+  }
+  measuring = false;
+  showBusy();
+  // A delete that was on its way has ended selecting, and its note stays.
+  if (!selecting) {
+    return;
+  }
+  showProfileNote(note);
+  if (body?.measurement) {
+    measured = { name, ...body };
+    showNote(regionValues, ...measuredLines(name, body));
+    regionResult.hidden = false;
+  }
+}
+
+// sendMeasurement sends the changes that wait first, as a photo does. It returns
+// the note, whether the measurement was sent, and the server's answer if there is one.
+async function sendMeasurement(name, region) {
+  const problem = await sendChanges();
+  if (problem) {
+    return { note: `Not measured: ${problem}` };
+  }
+  try {
+    const response = await fetch(`/api/profiles/${encodeURIComponent(name)}/measurements`, {
+      method: "POST",
+      body: JSON.stringify(region),
+    });
+    const body = await response.json();
+    const refused = response.ok ? body.refused : body.error;
+    if (refused) {
+      return { note: `Not measured: ${refused}`, body, sent: true };
+    }
+    return { note: "Measured. Nothing is saved yet. Check the numbers, then press Save.", body, sent: true };
+  } catch {
+    return { note: "coinbench stopped answering. Nothing was saved.", sent: true };
+  }
+}
+
+// measuredLines says what a measurement that passed found, and what a save changes.
+function measuredLines(name, { red, green, blue, uneven, carryOver, af, differs = [] }) {
+  const level = (n) => n.toFixed(3);
+  const lines = [`Measured: red ${level(red)}, green ${level(green)}, blue ${level(blue)}, even within ${uneven.toFixed(2)} stop.`];
+  if (carryOver) {
+    const off = Math.abs(carryOver.stops).toFixed(2);
+    lines.push(`The new place is ${off} ${off > 1 ? "stops" : "stop"} ${carryOver.stops < 0 ? "darker" : "brighter"} than the old one. ` +
+      `Save changes ${carried(carryOver)}, so photos stay as bright as before.`);
+  } else {
+    lines.push("Save changes only the sampling region.");
+  }
+  lines.push(...differs.map((differ) => takenWith(name, differ)));
+  if (af) {
+    lines.push(afWarning);
+  }
+  return lines;
+}
+
+// carried names the numbers that a carry-over changes, with their old and new values.
+function carried({ oldTarget, target, oldJPEGLevel, jpegLevel }) {
+  const changes = [];
+  if (target !== oldTarget) {
+    changes.push(`the target from ${oldTarget} to ${target}`);
+  }
+  if (jpegLevel !== oldJPEGLevel) {
+    changes.push(`the JPEG brightness from ${oldJPEGLevel} to ${jpegLevel}`);
+  }
+  return nameList.format(changes);
+}
+
+// saveRegion saves the measurement as its profile's sampling region, and
+// returns what the note says about it.
+async function saveRegion({ name, measurement, carryOver }) {
+  let body;
+  try {
+    const response = await fetch(`/api/profiles/${encodeURIComponent(name)}/region`, {
+      method: "PUT",
+      body: JSON.stringify({ measurement }),
+    });
+    body = await response.json();
+    if (!response.ok) {
+      // Unless another profile was chosen or the draft changed meanwhile.
+      if (measured?.measurement === measurement) {
+        // Save hides, and would take the focus with it.
+        const onSave = document.activeElement === saveButton;
+        dropMeasurement();
+        if (onSave) {
+          measureButton.focus();
+        }
+      }
+      return `Not saved: ${body.error}`;
+    }
+  } catch {
+    return "coinbench stopped answering. The line in the box says what the profile has.";
+  }
+  regionSaves++;
+  // The profile that was saved, which may not be the chosen one any more.
+  const copy = profiles.get(name);
+  if (copy) {
+    copy.samplingRegion = body.region;
+  }
+  if (measured?.measurement === measurement) {
+    setSelecting(false);
+    regionButton.focus();
+  }
+  showRegion();
+  const lines = [`Saved the sampling region of ${name}.`];
+  if (carryOver) {
+    lines.push(`Changed ${carried(carryOver)}.`);
+  }
+  if (body.notReady) {
+    lines.push(`${name} can't take photos yet: ${body.notReady}.`);
+  }
+  return lines.join(" ");
 }
 
 function clamp(value, low, high) {
@@ -1008,8 +1315,26 @@ levels.addEventListener("click", (event) => {
   magnifyAt(enlarge ? level / 2 : level, middle, enlarge);
 });
 
+// frameAt returns the place of a pointer event on the picture, in fractions of
+// the frame. A place outside the picture counts as on its edge.
+function frameAt(event) {
+  const box = frame.getBoundingClientRect();
+  const shown = shownPart();
+  return {
+    x: shown.x + clamp((event.clientX - box.left) / box.width, 0, 1) * shown.w,
+    y: shown.y + clamp((event.clientY - box.top) / box.height, 0, 1) * shown.h,
+  };
+}
+
 // A click puts that place in the middle, magnified.
 frame.addEventListener("click", (event) => {
+  // Not while selecting, and not after a press made then, though Escape may
+  // have ended selecting before the release.
+  const pressed = pressedToSelect;
+  pressedToSelect = false;
+  if (selecting || pressed) {
+    return;
+  }
   // The second click of a double click would count from the new part.
   if (event.detail > 1) {
     return;
@@ -1017,13 +1342,55 @@ frame.addEventListener("click", (event) => {
   if (magnify.hidden || levels.disabled || view.choices.length < 2) {
     return;
   }
-  const box = frame.getBoundingClientRect();
-  const shown = shownPart();
-  const at = {
-    x: clamp(shown.x + ((event.clientX - box.left) / box.width) * shown.w, 0, 1),
-    y: clamp(shown.y + ((event.clientY - box.top) / box.height) * shown.h, 0, 1),
-  };
-  magnifyAt(view.zoom === 1 ? view.choices[1] : view.zoom, at, enlarged);
+  magnifyAt(view.zoom === 1 ? view.choices[1] : view.zoom, frameAt(event), enlarged);
+});
+
+// While selecting, a drag on the picture draws the region. It goes on outside
+// the picture, and doesn't start while the page measures or before the camera
+// has said what the picture shows.
+frame.addEventListener("pointerdown", (event) => {
+  pressedToSelect = selecting;
+  if (!selecting || measuring || !view || event.button !== 0) {
+    return;
+  }
+  if (view.zoom * (enlarged ? 2 : 1) > drawZoom) {
+    // The levels are the camera's and the page's enlargement of its highest.
+    const levels = [...view.choices, 2 * view.choices.at(-1)];
+    const most = Math.max(...levels.filter((level) => level <= drawZoom));
+    showProfileNote(`Zoom out to ${most}x or less to draw a region, or type the numbers.`);
+    return;
+  }
+  frame.setPointerCapture(event.pointerId);
+  regionQuestion.hidden = true;
+  drag = { from: frameAt(event), x: event.clientX, y: event.clientY, moved: 0, drawing: false };
+});
+
+// A drag draws once it has gone further than a click from the press. If that
+// would drop a measurement that passed, only once it is also as large as the
+// smallest sampling region.
+frame.addEventListener("pointermove", (event) => {
+  if (!drag) {
+    return;
+  }
+  drag.to = frameAt(event);
+  drag.moved = Math.max(drag.moved, Math.hypot(event.clientX - drag.x, event.clientY - drag.y));
+  const { w, h } = inTenths(drag.from, drag.to);
+  drag.drawing ||= drag.moved >= clickMove && (!measured || (w >= minRegion && h >= minRegion));
+  if (drag.drawing) {
+    fill(drag.from, drag.to);
+    draftChanged();
+  }
+});
+
+// However the drag ends: the button let go, the touch cancelled, or the window
+// lost the mouse. A small drag asks before it drops a measurement that passed.
+frame.addEventListener("lostpointercapture", () => {
+  if (drag?.moved >= clickMove && measured) {
+    askedDrag = drag;
+    regionQuestion.hidden = false;
+    keepRegionButton.focus();
+  }
+  drag = null;
 });
 
 // Enter in the id field submits the form too.
@@ -1049,6 +1416,58 @@ profile.addEventListener("change", () => {
 });
 
 setButton.addEventListener("click", setProfile);
+
+regionButton.addEventListener("click", startSelecting);
+
+regionGroup.addEventListener("input", draftChanged);
+
+// A wheel turn over the focused field would change the draft, as if typed.
+regionGroup.addEventListener("wheel", (event) => {
+  if (event.target.matches("input")) {
+    event.target.blur();
+  }
+});
+
+measureButton.addEventListener("click", measureRegion);
+
+saveButton.addEventListener("click", async () => {
+  if (savingRegion) {
+    return;
+  }
+  savingRegion = true;
+  showProfileNote("");
+  showProfileNote(await saveRegion(measured));
+  savingRegion = false;
+});
+
+document.getElementById("cancel-region").addEventListener("click", cancelSelecting);
+
+document.getElementById("replace-region").addEventListener("click", () => {
+  fill(askedDrag.from, askedDrag.to);
+  draftChanged();
+  // Measure is disabled while the page is busy.
+  (measureButton.disabled ? regionFields.x : measureButton).focus();
+});
+
+keepRegionButton.addEventListener("click", keepRegion);
+
+// From anywhere on the page, as a press on the picture takes the focus from the
+// fields. It answers the question with Keep if it is open. Not an Escape for
+// something else: one that closes a dropdown, ends typing in another script,
+// or that the page has used.
+addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !selecting || measuring) {
+    return;
+  }
+  if (event.defaultPrevented || event.isComposing || event.target instanceof HTMLSelectElement) {
+    return;
+  }
+  if (regionQuestion.hidden) {
+    cancelSelecting();
+  } else {
+    keepRegion();
+  }
+});
 
 // A held Enter on another button can move the focus to one of these. It takes no
 // photo, makes and deletes no profile, and makes no JPEG.
