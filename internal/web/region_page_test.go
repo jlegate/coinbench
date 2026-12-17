@@ -1,8 +1,10 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -346,6 +348,15 @@ func TestRegionHiddenWithThePicture(t *testing.T) {
 	}
 	p.wantNoOutline("before the camera has said what the view is")
 	p.wantRegionText("before the camera has said what the view is", backgroundText)
+	// A drag then does nothing, and throws nothing.
+	p.js(`window.errors = 0; addEventListener("error", () => errors++)`)
+	p.click("set-region")
+	p.drag(0.1, 0.2, 0.3, 0.5)
+	if got := p.js("errors"); got != "0" {
+		t.Errorf("a drag before the camera has said what the view is threw %s errors", got)
+	}
+	p.wantFields("after a drag before the camera has said what the view is", "3 30 10 40")
+	p.click("cancel-region")
 	p.js(`window.viewAllowed = true`)
 	p.passTime(time.Second)
 	p.waitShows(watching)
@@ -432,4 +443,1108 @@ func TestCreateBetweenLists(t *testing.T) {
 	p.chooseProfile("newer")
 	p.wantRegionText("with the new profile", "No sampling region yet.")
 	p.wantNothingUncaught()
+}
+
+// Selecting a sampling region on the page: the drag, the fields, Measure and Save.
+
+const (
+	measuredNote = "Measured. Nothing is saved yet. Check the numbers, then press Save."
+	changedNote  = "The rectangle has changed. Measure again."
+	emptyNote    = "Not measured: drag a rectangle on the picture, or fill in all four numbers."
+	// What Measure and Save say when sideProfile() moves from background to
+	// rightOfBackground under stepRight(0.5).
+	halfMeasured = "Measured: red 0.150, green 0.200, blue 0.175, even within 0.00 stop.\n" +
+		"The new place is 1.00 stop darker than the old one. Save changes the target from 0.4 to 0.2 " +
+		"and the JPEG brightness from 0.8 to 0.4, so photos stay as bright as before."
+	halfSaved = "Saved the sampling region of side. Changed the target from 0.4 to 0.2 and the JPEG brightness from 0.8 to 0.4."
+)
+
+// selectPage opens the page on a camera whose photos are regionPhoto(light),
+// with these profiles and sideProfile() saved, side chosen and its settings sent.
+func selectPage(t *testing.T, light func(x, y float64) float64, others ...profile.Profile) (*page, *testServer, *photoCamera) {
+	t.Helper()
+	cam := newPhotoCamera()
+	cam.data = regionPhoto(light).DNG()
+	p, ts := profilesPage(t, cam, append(others, sideProfile())...)
+	p.chooseProfile("side")
+	p.send()
+	cam.waitValue(t, camera.Aperture, "11")
+	p.requests()
+	return p, ts, cam
+}
+
+// drag drags with the mouse on the picture's box from one place to another,
+// in fractions of the box, in a few moves. A place can be outside the box.
+func (p *page) drag(fromX, fromY, toX, toY float64) {
+	p.t.Helper()
+	p.mouse("mousePressed", fromX, fromY)
+	const moves = 4
+	for i := 1; i <= moves; i++ {
+		f := float64(i) / moves
+		p.mouse("mouseMoved", fromX+f*(toX-fromX), fromY+f*(toY-fromY))
+	}
+	p.mouse("mouseReleased", toX, toY)
+}
+
+// mouse sends one event of the mouse with the left button down, at a place in
+// fractions of the picture's box.
+func (p *page) mouse(kind string, x, y float64) {
+	p.t.Helper()
+	p.js(`document.getElementById("frame").scrollIntoView()`)
+	b := p.box("frame")
+	p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": %q, "x": %v, "y": %v, "button": "left", "buttons": 1, "clickCount": 1}`,
+		kind, b.X+x*b.Width, b.Y+y*b.Height))
+}
+
+// fields returns what the four fields hold, or "hidden" while the group is.
+func (p *page) fields() string {
+	p.t.Helper()
+	return unquote(p.t, p.js(`regionGroup.checkVisibility() ? Object.values(regionFields).map((field) => field.value).join(" ") : "hidden"`))
+}
+
+func (p *page) wantFields(when, want string) {
+	p.t.Helper()
+	if got := p.fields(); got != want {
+		p.t.Errorf("%s the fields hold %q, want %q", when, got, want)
+	}
+}
+
+// wantDragged checks that the fields hold about these numbers, in percent. A
+// mouse event is placed on a whole pixel, which is about 0.1% of the box.
+func (p *page) wantDragged(when string, want [4]float64) {
+	p.t.Helper()
+	var got [4]float64
+	if _, err := fmt.Sscan(p.fields(), &got[0], &got[1], &got[2], &got[3]); err != nil {
+		p.t.Fatalf("%s the fields hold %q: %v", when, p.fields(), err)
+	}
+	for i := range got {
+		if math.Abs(got[i]-want[i]) > 0.25 {
+			p.t.Errorf("%s the fields hold %v, want about %v", when, got, want)
+			return
+		}
+	}
+}
+
+// typeField types text into a field, in place of what it holds.
+func (p *page) typeField(id, text string) {
+	p.t.Helper()
+	p.js(fmt.Sprintf(`document.getElementById(%q).focus(); document.getElementById(%q).select()`, id, id))
+	if text == "" {
+		p.press("Delete", 46)
+		return
+	}
+	p.call("Input.insertText", map[string]any{"text": text}, nil)
+}
+
+// result returns the lines of the measurement's result, or "hidden" without
+// it. "[Save]" follows while Save shows.
+func (p *page) result() string {
+	p.t.Helper()
+	return unquote(p.t, p.js(`(() => {
+		if (!regionResult.checkVisibility()) {
+			return "hidden";
+		}
+		const lines = Array.from(regionValues.children, (line) => line.textContent).join("\n");
+		return saveButton.checkVisibility() ? lines + "\n[Save]" : lines;
+	})()`))
+}
+
+func (p *page) wantResult(when, want string) {
+	p.t.Helper()
+	if got := p.result(); got != want {
+		p.t.Errorf("%s the result is %q, want %q", when, got, want)
+	}
+}
+
+// wantDraft checks that the outline shows r with a dashed line.
+func (p *page) wantDraft(when string, r profile.Region) {
+	p.t.Helper()
+	p.wantOutline(when, r, camera.WholeFrame)
+	if got := p.js(`getComputedStyle(regionOutline).borderTopStyle`); got != `"dashed"` {
+		p.t.Errorf("%s the outline's line is %s, want dashed", when, got)
+	}
+}
+
+// wantSaved checks that the outline shows r with a solid line, which is the profile's.
+func (p *page) wantSaved(when string, r profile.Region) {
+	p.t.Helper()
+	p.wantOutline(when, r, camera.WholeFrame)
+	if got := p.js(`getComputedStyle(regionOutline).borderTopStyle`); got != `"solid"` {
+		p.t.Errorf("%s the outline's line is %s, want solid", when, got)
+	}
+}
+
+func measureOf(r string) string {
+	return "POST /api/profiles/side/measurements " + r
+}
+
+func TestDragSelectsARegion(t *testing.T) {
+	t.Parallel()
+	p, _, cam := selectPage(t, nil)
+	// Without selecting a drag draws nothing, and its click magnifies.
+	p.drag(0.6, 0.6, 0.7, 0.7)
+	p.waitMagnified(cam.Fake, 5, 0.6, 0.6, "5x")
+	p.pressLevel("1x")
+	p.waitMagnified(cam.Fake, 1, 0, 0, "1x")
+	p.wantFields("without selecting", "hidden")
+	p.wantSaved("without selecting", background)
+	if got := p.js(`[getComputedStyle(frame).cursor, magnifyHint.checkVisibility()].join()`); got != `"zoom-in,true"` {
+		t.Errorf("without selecting the cursor and the hint are %s, want zoom-in and shown", got)
+	}
+	p.requests()
+
+	p.focusOn("set-region")
+	p.pressEnter()
+	p.wantFields("at the start", "3 30 10 40")
+	p.wantFocus("at the start", "region-x")
+	p.wantDraft("at the start", background)
+	// A click with no press before it, as a screen reader can send.
+	p.js("live.click()")
+	if got := p.js(`[getComputedStyle(frame).cursor, magnifyHint.checkVisibility()].join()`); got != `"crosshair,false"` {
+		t.Errorf("while selecting the cursor and the hint are %s, want crosshair and hidden", got)
+	}
+	for _, tt := range []struct {
+		name                   string
+		fromX, fromY, toX, toY float64
+	}{
+		{"to the bottom right", 0.1, 0.2, 0.3, 0.5},
+		{"to the top left", 0.3, 0.5, 0.1, 0.2},
+		{"to the top right", 0.1, 0.5, 0.3, 0.2},
+		{"to the bottom left", 0.3, 0.2, 0.1, 0.5},
+	} {
+		p.drag(tt.fromX, tt.fromY, tt.toX, tt.toY)
+		p.wantDragged("after a drag "+tt.name, [4]float64{10, 20, 20, 30})
+	}
+	p.wantDraft("after the drags", profile.Region{X: 0.1, Y: 0.2, W: 0.2, H: 0.3})
+	// Onto the controls beside the picture, it selects none of their text.
+	wantNoSelection := func(when string) {
+		t.Helper()
+		if got := p.js(`getSelection().isCollapsed`); got != "true" {
+			t.Errorf("%s the page has a selection: %s", when, p.js(`getSelection().type`))
+		}
+	}
+	p.mouse("mousePressed", 0.3, 0.5)
+	p.mouse("mouseMoved", 0.05, 0.5)
+	p.mouse("mouseMoved", -0.2, 0.5)
+	wantNoSelection("during a drag onto the controls")
+	p.mouse("mouseReleased", -0.2, 0.5)
+	wantNoSelection("after a drag onto the controls")
+	p.wantDragged("after a drag onto the controls", [4]float64{0, 50, 30, 0})
+	p.drag(0.1, 0.2, 0.3, 0.5)
+	// The other buttons of the mouse don't drag.
+	b := p.box("frame")
+	for _, kind := range []string{"mousePressed", "mouseMoved", "mouseReleased"} {
+		p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": %q, "x": %v, "y": %v, "button": "right", "buttons": 2, "clickCount": 1}`,
+			kind, b.X+0.6*b.Width, b.Y+0.6*b.Height))
+	}
+	p.wantDragged("after a drag with the right button", [4]float64{10, 20, 20, 30})
+	// The press took the focus from the fields.
+	p.wantFocus("after the drags", "BODY")
+	// A click alone changes nothing, and neither does the mouse with its button up.
+	p.clickAt(0.5, 0.5)
+	p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": "mouseMoved", "x": %v, "y": %v}`, b.X+0.7*b.Width, b.Y+0.7*b.Height))
+	p.wantDragged("after a click and a move", [4]float64{10, 20, 20, 30})
+	// A drag whose capture is lost without a release, as when the window loses
+	// the mouse, draws no more.
+	p.mouse("mousePressed", 0.1, 0.2)
+	p.mouse("mouseMoved", 0.2, 0.3)
+	p.js(`frame.releasePointerCapture(1)`)
+	p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": "mouseMoved", "x": %v, "y": %v}`, b.X+0.7*b.Width, b.Y+0.7*b.Height))
+	p.wantDragged("after a lost capture", [4]float64{10, 20, 10, 10})
+	p.mouse("mouseReleased", 0.7, 0.7)
+	p.wantRequests("after drags and a click")
+	// Both edges are rounded, and the width is what lies between them.
+	p.js(`fill({ x: 0.10049, y: 0.10049 }, { x: 0.20051, y: 0.20051 })`)
+	p.wantFields("between two roundings", "10 10 10.1 10.1")
+
+	// Past the right and bottom edges the region stops at them.
+	p.drag(0.8, 0.85, 1.03, 1.05)
+	p.wantDragged("after a drag past the edges", [4]float64{80, 85, 20, 15})
+	if got := p.js(`[regionFields.x.valueAsNumber + regionFields.w.valueAsNumber, regionFields.y.valueAsNumber + regionFields.h.valueAsNumber].join()`); got != `"100,100"` {
+		t.Errorf("after a drag past the edges the region ends at %s, want 100,100", got)
+	}
+	p.click("measure")
+	p.waitProfileNote("after a measurement at the edges", measuredNote)
+
+	// Magnified, a drag gives fractions of the whole frame. The middle is where
+	// the first click was.
+	p.pressLevel("5x")
+	p.waitMagnified(cam.Fake, 5, 0.6, 0.6, "5x")
+	p.drag(0.25, 0.25, 0.75, 0.75)
+	p.wantDragged("after a drag at 5x", [4]float64{65, 65, 10, 10})
+	p.requests()
+
+	// After Cancel a click magnifies again.
+	p.click("cancel-region")
+	p.clickAt(0.25, 0.25)
+	p.waitMagnified(cam.Fake, 5, 0.55, 0.55, "5x")
+	p.pressLevel("1x")
+	p.waitMagnified(cam.Fake, 1, 0, 0, "1x")
+	// So does a click with no press, as a screen reader sends, after a click made while selecting.
+	p.click("set-region")
+	p.clickAt(0.5, 0.5)
+	p.click("cancel-region")
+	p.js("live.click()")
+	p.waitMagnified(cam.Fake, 5, 0, 0, "5x")
+
+	// A touch drags too. In a narrow window the page can scroll, but not then.
+	p.pressLevel("1x")
+	p.waitMagnified(cam.Fake, 1, 0, 0, "1x")
+	p.click("set-region")
+	p.resize(360, 800)
+	p.js(`document.getElementById("frame").scrollIntoView()`)
+	b = p.box("frame")
+	touch := func(kind string, x, y float64) {
+		p.input("Input.dispatchTouchEvent", fmt.Sprintf(`{"type": %q, "touchPoints": [{"x": %v, "y": %v}]}`, kind, b.X+x*b.Width, b.Y+y*b.Height))
+	}
+	touch("touchStart", 0.1, 0.2)
+	for i := 1; i <= 4; i++ {
+		f := float64(i) / 4
+		touch("touchMove", 0.1+f*0.4, 0.2+f*0.4)
+	}
+	p.input("Input.dispatchTouchEvent", `{"type": "touchEnd", "touchPoints": []}`)
+	p.wantDragged("after a touch", [4]float64{10, 20, 40, 40})
+	p.wantNothingUncaught()
+}
+
+// wantQuestion checks whether the question about a small drag shows.
+func (p *page) wantQuestion(when string, want bool) {
+	p.t.Helper()
+	if got := p.js(`regionQuestion.checkVisibility()`); got != fmt.Sprint(want) {
+		p.t.Errorf("%s the question shows: %s, want %t", when, got, want)
+	}
+}
+
+func TestSmallDrags(t *testing.T) {
+	t.Parallel()
+	p, _, _ := selectPage(t, nil)
+	p.click("set-region")
+	p.js(`document.getElementById("frame").scrollIntoView()`)
+	b := p.box("frame")
+	// at sends one event of the mouse with the left button down, this many
+	// pixels from a whole pixel near the middle of the picture.
+	midX, midY := math.Round(b.X+b.Width/2), math.Round(b.Y+b.Height/2)
+	at := func(kind string, dx, dy float64) {
+		p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": %q, "x": %v, "y": %v, "button": "left", "buttons": 1, "clickCount": 1}`,
+			kind, midX+dx, midY+dy))
+	}
+	smallDrag := func(dx, dy float64) {
+		at("mousePressed", 0, 0)
+		at("mouseMoved", dx, dy)
+		at("mouseReleased", dx, dy)
+	}
+
+	// Without a measurement a move of less than 5 pixels from the press is a click.
+	smallDrag(3, 3)
+	smallDrag(0, -4)
+	p.wantFields("after moves of less than 5 pixels", "3 30 10 40")
+	p.wantQuestion("after moves of less than 5 pixels", false)
+	p.wantProfileNote("after moves of less than 5 pixels", "")
+	// A move of 5 draws.
+	smallDrag(5, 0)
+	p.wantDragged("after a move of 5 pixels", [4]float64{(midX - b.X) / b.Width * 100, (midY - b.Y) / b.Height * 100, 5 / b.Width * 100, 0})
+	p.wantQuestion("after a move of 5 pixels", false)
+	// So does one of 4 each way, as the distance is straight from the press.
+	smallDrag(4, 4)
+	p.wantDragged("after a move of 4 each way", [4]float64{(midX - b.X) / b.Width * 100, (midY - b.Y) / b.Height * 100, 4 / b.Width * 100, 4 / b.Height * 100})
+	// Once it draws it goes on, also back near the press.
+	at("mousePressed", 0, 0)
+	at("mouseMoved", 8, 0)
+	at("mouseMoved", 2, 0)
+	at("mouseReleased", 2, 0)
+	p.wantDragged("after a drag back near the press", [4]float64{(midX - b.X) / b.Width * 100, (midY - b.Y) / b.Height * 100, 2 / b.Width * 100, 0})
+	p.wantRequests("after the small moves")
+
+	// With a measurement that passed a drag of less than 2% either way asks,
+	// unless it is a click, and changes nothing yet.
+	measure := func() {
+		t.Helper()
+		p.drag(0.1, 0.2, 0.3, 0.5)
+		p.click("measure")
+		p.waitProfileNote("after Measure", measuredNote)
+	}
+	measure()
+	result := p.result()
+	wantAsked := func(when string) {
+		t.Helper()
+		p.wantQuestion(when, true)
+		p.wantFocus(when, "keep-region")
+		p.wantDragged(when, [4]float64{10, 20, 20, 30})
+		p.wantResult(when, result)
+		p.wantProfileNote(when, measuredNote)
+	}
+	wantKept := func(when string) {
+		t.Helper()
+		p.wantQuestion(when, false)
+		p.wantDragged(when, [4]float64{10, 20, 20, 30})
+		p.wantResult(when, result)
+		p.wantProfileNote(when, measuredNote)
+	}
+	smallDrag(3, 3)
+	smallDrag(0, -4)
+	wantKept("after moves of less than 5 pixels")
+	smallDrag(5, 0)
+	wantAsked("after a drag of 5 pixels")
+	// Keep leaves the draft and its measurement.
+	p.pressEnter()
+	wantKept("after Keep")
+	p.wantFocus("after Keep", "save-region")
+	// So does Escape, and selecting goes on.
+	smallDrag(6, 0)
+	wantAsked("after a second small drag")
+	p.press("Escape", 27)
+	wantKept("after Escape")
+	p.wantFocus("after Escape", "save-region")
+	// A press that doesn't move closes the question and asks nothing.
+	smallDrag(6, 0)
+	wantAsked("before a press")
+	smallDrag(0, 0)
+	wantKept("after a press")
+	// A drag that went further and came back near the press is no click.
+	at("mousePressed", 0, 0)
+	at("mouseMoved", 60, 0)
+	at("mouseMoved", 3, 0)
+	at("mouseReleased", 3, 0)
+	wantAsked("after a drag out and back")
+	p.press("Escape", 27)
+	wantKept("after Escape on the drag out and back")
+
+	// Replace draws what was dragged, here 10% wide and less than 2% high.
+	p.drag(0.5, 0.5, 0.6, 0.51)
+	wantAsked("after a drag under 2% high")
+	p.click("replace-region")
+	p.wantQuestion("after Replace", false)
+	p.wantDragged("after Replace", [4]float64{50, 50, 10, 1})
+	p.wantResult("after Replace", "hidden")
+	p.wantProfileNote("after Replace", changedNote)
+	p.wantFocus("after Replace", "measure")
+	// While Measure is disabled, Replace puts the focus on the first field.
+	measure()
+	p.drag(0.5, 0.5, 0.6, 0.51)
+	wantAsked("before a Replace while Measure is disabled")
+	p.js(`measureButton.disabled = true`)
+	p.click("replace-region")
+	p.wantFocus("after a Replace while Measure is disabled", "region-x")
+	p.js(`measureButton.disabled = false`)
+
+	// The question goes with the measurement: on Measure and when selecting ends.
+	measure()
+	smallDrag(6, 0)
+	wantAsked("before Measure")
+	p.click("measure")
+	p.wantQuestion("after Measure", false)
+	p.waitProfileNote("after Measure", measuredNote)
+	smallDrag(6, 0)
+	wantAsked("before Cancel")
+	p.click("cancel-region")
+	p.click("set-region")
+	p.wantQuestion("after Cancel", false)
+
+	// The smallest drag that draws, in whole pixels by the page's own rounding,
+	// and one pixel less either way, which asks.
+	var least struct{ X, Y float64 }
+	p.jsInto(&least, fmt.Sprintf(`(() => {
+		const box = frame.getBoundingClientRect();
+		const at = (dx, dy) => ({ x: (%v + dx - box.left) / box.width, y: (%v + dy - box.top) / box.height });
+		let x = 1;
+		let y = 1;
+		while (inTenths(at(0, 0), at(x, 0)).w < 2) x++;
+		while (inTenths(at(0, 0), at(0, y)).h < 2) y++;
+		return { x, y };
+	})()`, midX, midY))
+	measure()
+	smallDrag(least.X-1, least.Y)
+	wantAsked("after a drag 1 pixel less than 2% wide")
+	p.pressEnter()
+	smallDrag(least.X, least.Y-1)
+	wantAsked("after a drag 1 pixel less than 2% high")
+	p.pressEnter()
+	smallDrag(least.X, least.Y)
+	p.wantQuestion("after a drag of 2%", false)
+	p.wantDragged("after a drag of 2%", [4]float64{(midX - b.X) / b.Width * 100, (midY - b.Y) / b.Height * 100, 2, 2})
+	p.wantResult("after a drag of 2%", "hidden")
+
+	// A larger drag draws at once too, and asks nothing.
+	measure()
+	p.drag(0.5, 0.5, 0.53, 0.53)
+	p.wantQuestion("after a drag of 3%", false)
+	p.wantDragged("after a drag of 3%", [4]float64{50, 50, 3, 3})
+	p.wantResult("after a drag of 3%", "hidden")
+	p.wantProfileNote("after a drag of 3%", changedNote)
+	p.wantNothingUncaught()
+}
+
+func TestEndSelecting(t *testing.T) {
+	t.Parallel()
+	p, ts, cam := selectPage(t, nil, withRegion("other", clean))
+	saved := readText(t, ts.profileFile("side"))
+	wantEnded := func(when string) {
+		t.Helper()
+		p.wantFields(when, "hidden")
+		p.wantResult(when, "hidden")
+		p.wantSaved(when, background)
+		if got := p.js(`regionButton.checkVisibility()`); got != "true" {
+			t.Errorf("%s the start button doesn't show", when)
+		}
+	}
+
+	p.click("set-region")
+	p.drag(0.1, 0.2, 0.3, 0.5)
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.wantFocus("after the drag", "BODY")
+	p.press("Escape", 27)
+	wantEnded("after Escape")
+	p.wantFocus("after Escape", "set-region")
+
+	// An Escape for something else ends nothing: on a dropdown, which it may
+	// close, one that the page has used, and one during a composition.
+	p.click("set-region")
+	p.focusOn("iso")
+	p.press("Escape", 27)
+	p.focusOn("region-x")
+	p.js(`regionFields.x.addEventListener("keydown", (event) => event.preventDefault(), { once: true })`)
+	p.press("Escape", 27)
+	p.js(`regionFields.x.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true }))`)
+	p.wantFields("after an Escape for something else", "3 30 10 40")
+	// Keys sent to the window, as some tools do, throw nothing, and Escape ends selecting.
+	p.js(`window.errors = 0; addEventListener("error", () => errors++)`)
+	p.js(`dispatchEvent(new KeyboardEvent("keydown", { key: "a" }))`)
+	p.js(`dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))`)
+	if got := p.js("errors"); got != "0" {
+		t.Errorf("keys sent to the window threw %s errors", got)
+	}
+	wantEnded("after an Escape sent to the window")
+
+	// Escape with the button down: the release doesn't magnify.
+	p.click("set-region")
+	p.mouse("mousePressed", 0.1, 0.2)
+	p.mouse("mouseMoved", 0.2, 0.3)
+	p.press("Escape", 27)
+	p.mouse("mouseMoved", 0.4, 0.6)
+	p.mouse("mouseReleased", 0.4, 0.6)
+	wantEnded("after Escape with the button down")
+	// Started again with the button still down, the old drag doesn't go on.
+	p.click("set-region")
+	p.mouse("mousePressed", 0.1, 0.2)
+	p.press("Escape", 27)
+	p.click("set-region")
+	p.mouse("mouseMoved", 0.4, 0.6)
+	p.mouse("mouseReleased", 0.4, 0.6)
+	p.wantFields("after a start with the button down", "3 30 10 40")
+	p.click("cancel-region")
+	if zoom, _ := cam.Magnification(); zoom != 1 {
+		t.Errorf("after Escape with the button down the camera magnifies %v times", zoom)
+	}
+
+	p.click("set-region")
+	p.typeField("region-x", "50")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.focusOn("cancel-region")
+	p.pressEnter()
+	wantEnded("after Cancel")
+	p.wantFocus("after Cancel", "set-region")
+	// Starting again shows the profile's region and no result.
+	p.click("set-region")
+	p.wantFields("when started again", "3 30 10 40")
+	p.wantResult("when started again", "hidden")
+
+	p.drag(0.1, 0.2, 0.3, 0.5)
+	p.chooseProfile("other")
+	p.wantFields("after another profile", "hidden")
+	p.wantOutline("after another profile", clean, camera.WholeFrame)
+	p.chooseProfile("side")
+	wantEnded("with side again")
+	wantFile(t, ts.profileFile("side"), saved)
+
+	p.click("set-region")
+	p.click("delete-profile")
+	p.click("delete")
+	p.waitProfileNote("after Delete it", "Deleted the profile side")
+	p.wantFields("after Delete it", "hidden")
+	p.wantRequests("in the end",
+		measureOf(`{"x":0.1,"y":0.2,"w":0.2,"h":0.3}`),
+		measureOf(`{"x":0.5,"y":0.3,"w":0.1,"h":0.4}`),
+		"DELETE /api/profiles/side")
+	cam.wantPhotos(t, 2)
+
+	// A delete on its way when Measure is pressed ends selecting, and the
+	// measurement's answer shows nothing.
+	p.chooseProfile("other")
+	p.click("set-region")
+	p.click("delete-profile")
+	p.js(`holdNext("DELETE /api/profiles/other", [200, {}])`)
+	p.click("delete")
+	letGo := hold(t, cam)
+	p.click("measure")
+	cam.waitPhotos(t, 3)
+	p.js("letGo()")
+	p.waitProfileNote("after a delete during the measurement", "Deleted the profile other")
+	letGo()
+	waitFor(t, "the measurement", func() bool {
+		return p.js(`requests.includes("POST /api/profiles/other/measurements answered")`) == "true"
+	})
+	p.wantProfileNote("after the measurement", "Deleted the profile other")
+	if got := p.js(`[regionGroup.hidden, regionResult.hidden].join()`); got != `"true,true"` {
+		t.Errorf("after the measurement the group and the result are hidden: %s, want true,true", got)
+	}
+	p.wantNothingUncaught()
+}
+
+func TestRegionFields(t *testing.T) {
+	t.Parallel()
+	byHand := withRegion("hand", profile.Region{X: 0.0125, Y: 0.07, W: 0.125, H: 0.2})
+	atTheEdge := withRegion("edge", profile.Region{X: 0.8875, Y: 0.6875, W: 0.1125, H: 0.3125})
+	p, ts, _ := selectPage(t, nil, byHand, atTheEdge)
+	// The fields have one decimal.
+	p.chooseProfile("hand")
+	p.click("set-region")
+	p.wantFields("with a region written by hand", "1.3 7 12.5 20")
+	// Both edges are rounded, so a region at the frame's edge stays inside.
+	p.chooseProfile("edge")
+	p.click("set-region")
+	p.wantFields("with a region at the edge", "88.8 68.8 11.2 31.2")
+	// The line in the box says the same.
+	p.wantRegionText("with a region at the edge", "Sampling region: left 88.8%, top 68.8%, width 11.2%, height 31.2% of the frame.")
+	p.click("measure")
+	p.waitProfileNote("with a region at the edge", measuredNote)
+	p.chooseProfile("side")
+	p.requests()
+	p.click("set-region")
+	p.typeField("region-x", "50")
+	p.typeField("region-w", "12.5")
+	p.wantDraft("after typing", profile.Region{X: 0.5, Y: 0.3, W: 0.125, H: 0.4})
+	p.wantRegionText("after typing", backgroundText)
+
+	p.typeField("region-h", "")
+	p.wantNoOutline("with a field empty")
+	p.click("measure")
+	p.waitProfileNote("with a field empty", emptyNote)
+	p.typeField("region-h", "0")
+	p.wantNoOutline("with a height of 0")
+	p.wantRequests("with a field empty")
+
+	// A wheel turn over the focused field changes nothing.
+	p.typeField("region-y", "30")
+	b := p.box("region-y")
+	p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": "mouseWheel", "x": %v, "y": %v, "deltaX": 0, "deltaY": -100}`, b.X+b.Width/2, b.Y+b.Height/2))
+	p.wantFields("after a wheel turn", "50 30 12.5 0")
+
+	// A file that breaks leaves the mode and the draft. The server refuses.
+	p.typeField("region-h", "40")
+	ts.writeProfileFile(t, "side", "{")
+	p.passTime(time.Second)
+	broken := "side.json: jsontext: unexpected EOF after offset 1"
+	p.wantRegionText("with the file broken", "This profile can't be used: "+broken)
+	p.wantFields("with the file broken", "50 30 12.5 40")
+	p.wantDraft("with the file broken", profile.Region{X: 0.5, Y: 0.3, W: 0.125, H: 0.4})
+	p.click("measure")
+	p.waitProfileNote("with the file broken", "Not measured: "+broken)
+	p.wantResult("with the file broken", "hidden")
+
+	// The button starts nothing for a broken profile, and keeps the focus.
+	p.click("cancel-region")
+	p.focusOn("set-region")
+	p.pressEnter()
+	p.waitProfileNote("on a broken profile", "Not started: this profile can't be used: "+broken)
+	p.wantFields("on a broken profile", "hidden")
+	p.wantFocus("on a broken profile", "set-region")
+	if err := os.Remove(ts.profileFile("side")); err != nil {
+		t.Fatal(err)
+	}
+	p.passTime(time.Second)
+	p.click("set-region")
+	p.waitProfileNote("on a profile without its file", "Not started: this profile can't be used: its file is gone")
+	p.wantFields("on a profile without its file", "hidden")
+
+	p.chooseProfile("")
+	if got := p.js(`regionButton.disabled`); got != "true" {
+		t.Error("with None the start button is enabled")
+	}
+	p.wantNothingUncaught()
+}
+
+func TestMeasureAndSaveWithTheKeyboard(t *testing.T) {
+	t.Parallel()
+	p, ts, cam := selectPage(t, stepRight(0.5))
+	before := readText(t, ts.profileFile("side"))
+	p.focusOn("set-region")
+	p.pressEnter()
+	p.typeField("region-x", "15")
+	p.press("Tab", 9)
+	p.wantFocus("after a Tab in Left", "region-y")
+	p.press("Tab", 9)
+	p.press("Tab", 9)
+	p.press("Tab", 9)
+	p.wantFocus("after the fields", "measure")
+
+	p.js(`holdNext("POST /api/profiles/side/measurements")`)
+	p.pressEnter()
+	p.waitProfileNote("during the measurement", "Measuring the background")
+	cam.waitPhotos(t, 1)
+	p.js("letGo()")
+	p.waitProfileNote("after the measurement", measuredNote)
+	p.wantFocus("after the measurement", "measure")
+	p.wantResult("after the measurement", halfMeasured+"\n[Save]")
+	described := p.js(`saveButton.ariaDescribedByElements.map((e) => e.innerText).join()`)
+	if want := fmt.Sprintf("%q", halfMeasured); described != want {
+		t.Errorf("Save is described by %s, want %s", described, want)
+	}
+	wantFile(t, ts.profileFile("side"), before)
+
+	p.press("Tab", 9)
+	p.wantFocus("after a Tab from Measure", "save-region")
+	p.pressEnter()
+	p.waitProfileNote("after Save", halfSaved)
+	p.wantFocus("after Save", "set-region")
+	p.wantFields("after Save", "hidden")
+	moved := rightOfBackground
+	p.wantSaved("after Save", moved)
+	p.wantRegionText("after Save", "Sampling region: left 15%, top 30%, width 10%, height 40% of the frame.")
+	saved, err := ts.profiles.Load("side")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sideProfile()
+	want.SamplingRegion = moved
+	want.Target = 0.2
+	want.JPEGLevel = 0.4
+	if saved != want {
+		t.Errorf("the file has %+v, want %+v", saved, want)
+	}
+	p.wantRequests("in the end", measureOf(`{"x":0.15,"y":0.3,"w":0.1,"h":0.4}`), "PUT /api/profiles/side/region")
+	p.wantNothingUncaught()
+}
+
+// A profile made on the page has no target, so only the region changes.
+func TestSaveAProfileWithoutATarget(t *testing.T) {
+	t.Parallel()
+	bare := sideProfile()
+	bare.Name = "bare"
+	bare.SamplingRegion = profile.Region{}
+	bare.Target = 0
+	bare.JPEGLevel = 0
+	p, ts, _ := selectPage(t, nil, bare)
+	// The fields of side's region are left from before.
+	p.click("set-region")
+	p.click("cancel-region")
+	p.chooseProfile("bare")
+	p.click("set-region")
+	p.wantFields("at the start", "   ")
+	p.wantNoOutline("at the start")
+	p.typeField("region-x", "2.5")
+	p.typeField("region-y", "75")
+	p.typeField("region-w", "10")
+	p.typeField("region-h", "20")
+	p.wantDraft("after typing", clean)
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.wantResult("after Measure", "Measured: red 0.300, green 0.400, blue 0.350, even within 0.00 stop.\n"+
+		"Save changes only the sampling region.\n[Save]")
+	p.click("save-region")
+	p.waitProfileNote("after Save", "Saved the sampling region of bare. bare can't take photos yet: the profile has no target yet.")
+	p.wantSaved("after Save", clean)
+	saved, err := ts.profiles.Load("bare")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.SamplingRegion != clean || saved.Target != 0 || saved.JPEGLevel != 0 {
+		t.Errorf("the file has %+v, want the region %+v and no target", saved, clean)
+	}
+}
+
+func TestMeasurementResult(t *testing.T) {
+	t.Parallel()
+	p, ts, _ := selectPage(t, stepRight(0.5))
+	before := readText(t, ts.profileFile("side"))
+	p.click("set-region")
+	p.wantResult("before a measurement", "hidden")
+	p.typeField("region-x", "15")
+	measure := func(when string) {
+		t.Helper()
+		p.click("measure")
+		p.waitProfileNote(when, measuredNote)
+		p.wantResult(when, halfMeasured+"\n[Save]")
+	}
+
+	measure("after Measure")
+	p.typeField("region-x", "15.1")
+	p.waitProfileNote("after a change in a field", changedNote)
+	p.wantResult("after a change in a field", "hidden")
+	p.typeField("region-x", "15")
+	measure("after Measure again")
+	p.drag(0.15, 0.3, 0.25, 0.7)
+	p.waitProfileNote("after a drag", changedNote)
+	p.wantResult("after a drag", "hidden")
+
+	// A press hides the result at once, also when the answer is a refusal.
+	p.typeField("region-x", "15")
+	p.typeField("region-y", "30")
+	p.typeField("region-w", "10")
+	p.typeField("region-h", "40")
+	measure("before a refusal")
+	p.js(`holdNext("POST /api/profiles/side/measurements", [200, { refused: "the region is clipped", region: { x: 0.15, y: 0.3, w: 0.1, h: 0.4 } }])`)
+	p.click("measure")
+	p.wantResult("while a measurement of the same draft runs", "hidden")
+	p.js("letGo()")
+	p.waitProfileNote("after a refusal of the same draft", "Not measured: the region is clipped")
+	p.wantResult("after a refusal of the same draft", "hidden")
+	p.typeField("region-x", "24")
+	p.typeField("region-y", "40")
+	p.typeField("region-h", "20")
+	p.js(`holdNext("POST /api/profiles/side/measurements")`)
+	p.click("measure")
+	p.wantResult("while a measurement that is refused runs", "hidden")
+	p.js("letGo()")
+	waitFor(t, "the refusal", func() bool { return strings.HasPrefix(p.profileNote(), "Not measured: the region is not even") })
+	p.wantResult("after a refusal", "hidden")
+	p.wantFields("after a refusal", "24 40 10 20")
+	for _, tt := range []struct{ fake, want string }{
+		{`[500, { error: "the photo failed" }]`, "Not measured: the photo failed"},
+		{`"throw"`, "coinbench stopped answering. Nothing was saved."},
+	} {
+		p.js(fmt.Sprintf(`holdNext("POST /api/profiles/side/measurements", %s)`, tt.fake))
+		p.click("measure")
+		p.js("letGo()")
+		p.waitProfileNote("after a failure", tt.want)
+		p.wantResult("after a failure", "hidden")
+	}
+
+	// A photo leaves the result, and Save then saves.
+	p.typeField("region-x", "15")
+	p.typeField("region-y", "30")
+	p.typeField("region-h", "40")
+	measure("before a photo")
+	p.typeID("1")
+	p.click("take-photo")
+	waitFor(t, "the photo", func() bool { return strings.HasPrefix(p.photoNote(), "Saved") })
+	p.wantResult("after a photo", halfMeasured+"\n[Save]")
+	wantFile(t, ts.profileFile("side"), before)
+	p.click("save-region")
+	p.waitProfileNote("after Save", halfSaved)
+
+	// The settings that differ and AF, each only when the answer has them.
+	p.click("set-region")
+	p.nudge("Shutter darker")
+	p.click("measure")
+	p.waitProfileNote("with another shutter", measuredNote)
+	const saveOnly = "Save changes only the sampling region."
+	p.wantResult("with another shutter", measuredLine(0.15, 0.2, 0.175)+"\n"+saveOnly+"\n"+
+		"Taken with shutter 1/45, but side uses 1/30.\n[Save]")
+	p.js(`holdNext("POST /api/profiles/side/measurements", [200, {
+		measurement: "M", region: { x: 0.15, y: 0.3, w: 0.1, h: 0.4 }, red: 0.1, green: 0.2, blue: 0.3, uneven: 0.05, af: true,
+	}])`)
+	p.click("measure")
+	p.js("letGo()")
+	p.waitProfileNote("on AF", measuredNote)
+	p.wantResult("on AF", "Measured: red 0.100, green 0.200, blue 0.300, even within 0.05 stop.\n"+saveOnly+"\n"+
+		"Warning: the lens is on AF, so the camera may have refocused. Set it to MF.\n[Save]")
+	if got := p.js(`regionValues.querySelector(".warning").textContent`); !strings.Contains(got, "AF") {
+		t.Errorf("the line in bold is %s, want the one about AF", got)
+	}
+
+	// A profile with a JPEG level and no target: only the JPEG level changes.
+	p.js(`holdNext("POST /api/profiles/side/measurements", [200, {
+		measurement: "M", region: { x: 0.15, y: 0.3, w: 0.1, h: 0.4 }, red: 0.1, green: 0.2, blue: 0.3, uneven: 0.05,
+		carryOver: { stops: 1.5, oldTarget: 0, target: 0, oldJPEGLevel: 0.2, jpegLevel: 0.5657 },
+	}])`)
+	p.click("measure")
+	p.js("letGo()")
+	p.waitProfileNote("with one number carried over", measuredNote)
+	p.wantResult("with one number carried over", "Measured: red 0.100, green 0.200, blue 0.300, even within 0.05 stop.\n"+
+		"The new place is 1.50 stops brighter than the old one. Save changes the JPEG brightness from 0.2 to 0.5657, "+
+		"so photos stay as bright as before.\n[Save]")
+	p.wantNothingUncaught()
+}
+
+func TestCancelSavesNothing(t *testing.T) {
+	t.Parallel()
+	p, ts, _ := selectPage(t, stepRight(0.5))
+	before := readText(t, ts.profileFile("side"))
+	for _, end := range []func(){
+		func() { p.click("cancel-region") },
+		func() { p.press("Escape", 27) },
+	} {
+		p.click("set-region")
+		p.typeField("region-x", "15")
+		p.click("measure")
+		p.waitProfileNote("after Measure", measuredNote)
+		end()
+		p.wantFields("after the end", "hidden")
+		p.click("set-region")
+		p.wantResult("when started again", "hidden")
+		p.click("cancel-region")
+	}
+	p.wantRequests("in the end", measureOf(`{"x":0.15,"y":0.3,"w":0.1,"h":0.4}`), measureOf(`{"x":0.15,"y":0.3,"w":0.1,"h":0.4}`))
+	wantFile(t, ts.profileFile("side"), before)
+}
+
+func TestSaveRefused(t *testing.T) {
+	t.Parallel()
+	p, ts, _ := selectPage(t, stepRight(0.5))
+	p.click("set-region")
+	p.typeField("region-x", "15")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+
+	// An edit by hand after the measurement.
+	edited := sideProfile()
+	edited.Tolerance = 0.3
+	ts.saveProfile(t, edited)
+	after := readText(t, ts.profileFile("side"))
+	p.focusOn("save-region")
+	p.pressEnter()
+	p.waitProfileNote("after an edit", "Not saved: the profile's file has changed since the measurement. Measure again")
+	p.wantResult("after an edit", "hidden")
+	p.wantFocus("after an edit", "measure")
+	p.wantFields("after an edit", "15 30 10 40")
+	wantFile(t, ts.profileFile("side"), after)
+
+	// Another page measures after this one.
+	p.click("measure")
+	p.waitProfileNote("after Measure again", measuredNote)
+	other := ts.measure(t, "side", rightOfBackground).mustPass(t)
+	p.click("save-region")
+	p.waitProfileNote("after another page's measurement", "Not saved: this measurement is not the newest one any more, or coinbench was started again. Measure again")
+	p.wantResult("after another page's measurement", "hidden")
+	wantFile(t, ts.profileFile("side"), after)
+	if saved := ts.wantRegionSaved(t, "side", other); saved.SamplingRegion != rightOfBackground {
+		t.Errorf("the other page's save has the region %+v, want %+v", saved.SamplingRegion, rightOfBackground)
+	}
+
+	// No answer: the line in the box says what the profile has.
+	p.click("measure")
+	p.waitProfileNote("after Measure on the saved region", measuredNote)
+	p.js(`holdNext("PUT /api/profiles/side/region", "throw")`)
+	p.click("save-region")
+	p.js("letGo()")
+	p.waitProfileNote("with no answer", "coinbench stopped answering. The line in the box says what the profile has.")
+	p.wantNothingUncaught()
+}
+
+func TestSaveOnceAndInOrder(t *testing.T) {
+	t.Parallel()
+	p, ts, cam := selectPage(t, stepRight(0.5), withRegion("other", clean))
+	before := readText(t, ts.profileFile("side"))
+	p.click("set-region")
+	p.typeField("region-x", "15")
+	p.focusOn("measure")
+	letGo := hold(t, cam)
+	p.enterKey("keyDown", false)
+	cam.waitPhotos(t, 1)
+	p.enterKey("keyDown", true)
+	letGo()
+	p.waitProfileNote("after the measurement", measuredNote)
+	p.wantFocus("after the measurement", "measure")
+	p.enterKey("keyDown", true)
+	p.enterKey("keyUp", false)
+	cam.wantPhotos(t, 1)
+	p.wantProfileNote("after a held Enter on Measure", measuredNote)
+	wantFile(t, ts.profileFile("side"), before)
+
+	p.focusOn("save-region")
+	p.enterKey("keyDown", false)
+	p.waitProfileNote("after Save", halfSaved)
+	p.wantFocus("after Save", "set-region")
+	p.enterKey("keyDown", true)
+	p.enterKey("keyUp", false)
+	p.wantFields("after a held Enter on Save", "hidden")
+	p.wantRequests("after held keys", measureOf(`{"x":0.15,"y":0.3,"w":0.1,"h":0.4}`), "PUT /api/profiles/side/region")
+
+	// Two fast presses, with the answer held.
+	p.click("set-region")
+	p.typeField("region-x", "3")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.js(`holdNext("PUT /api/profiles/side/region")`)
+	p.click("save-region")
+	p.click("save-region")
+	p.js("letGo()")
+	waitFor(t, "the save", func() bool { return strings.HasPrefix(p.profileNote(), "Saved") })
+	p.wantRequests("after two presses", measureOf(`{"x":0.03,"y":0.3,"w":0.1,"h":0.4}`), "PUT /api/profiles/side/region")
+
+	// Another profile chosen while the answer is held.
+	p.click("set-region")
+	p.typeField("region-x", "15")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.js(`holdNext("PUT /api/profiles/side/region")`)
+	p.click("save-region")
+	p.focusOn("profile")
+	p.chooseProfile("other")
+	p.js("letGo()")
+	p.waitProfileNote("after a save with another profile chosen", halfSaved)
+	p.wantProfile("after a save with another profile chosen", "other")
+	p.wantFocus("after a save with another profile chosen", "profile")
+	p.wantSaved("with other chosen", clean)
+	p.chooseProfile("side")
+	p.wantSaved("with side chosen again", rightOfBackground)
+
+	// A list asked for before the answer to Save comes after it. It has the old region.
+	p.click("set-region")
+	p.typeField("region-x", "3")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.js(`holdNext("GET /api/profiles")`)
+	p.startTime(time.Second)
+	waitFor(t, "the list", func() bool { return p.js(`requests.includes("GET /api/profiles")`) == "true" })
+	p.click("save-region")
+	p.waitProfileNote("after Save", "Saved the sampling region of side. Changed the target from 0.2 to 0.4 and the JPEG brightness from 0.4 to 0.8.")
+	p.js("letGo()")
+	waitFor(t, "the list's answer", func() bool { return p.js(`requests.includes("GET /api/profiles answered")`) == "true" })
+	p.wantSaved("after a list from before Save", background)
+	p.wantNothingUncaught()
+}
+
+// wantProfileNote checks the note below the box now.
+func (p *page) wantProfileNote(when, want string) {
+	p.t.Helper()
+	if got := p.profileNote(); got != want {
+		p.t.Errorf("%s the note says %q, want %q", when, got, want)
+	}
+}
+
+func TestControlsDuringAMeasurement(t *testing.T) {
+	t.Parallel()
+	p, ts, cam := selectPage(t, nil)
+	// What disabled() leaves out.
+	regionDisabled := func() string {
+		t.Helper()
+		return unquote(t, p.js(`["create", "region-x", "measure", "cancel-region", "profile", "delete-profile", "make-jpeg"]
+			.filter((id) => document.getElementById(id).matches(":disabled")).join(" ")`))
+	}
+	p.click("set-region")
+
+	// This page's photo and JPEG: the draft can change, but nothing is measured.
+	letGo := hold(t, cam)
+	p.typeID("1")
+	p.click("take-photo")
+	cam.waitPhotos(t, 1)
+	if got, want := regionDisabled(), "create measure make-jpeg"; got != want {
+		t.Errorf("during this page's photo %q are disabled, want %q", got, want)
+	}
+	letGo()
+	waitFor(t, "the photo", func() bool { return strings.HasPrefix(p.photoNote(), "Saved") })
+	saved := p.photoNote()
+	p.pick("saved-photo", "1-obverse.dng")
+	p.pick("jpeg-profile", "side")
+	p.js(`holdNext("POST /api/jpegs", [500, { error: "the disk is full" }])`)
+	p.click("make-jpeg")
+	if got, want := regionDisabled(), "create measure make-jpeg"; got != want {
+		t.Errorf("during this page's JPEG %q are disabled, want %q", got, want)
+	}
+	p.js("letGo()")
+	p.waitSavedNote("after the JPEG", "Not made: the disk is full")
+
+	p.click("delete-profile")
+	p.wantDeleteQuestion("before Measure", askDeleteSide)
+	// A drag that goes on when Measure is pressed.
+	p.mouse("mousePressed", 0.4, 0.4)
+	letGo = hold(t, cam)
+	p.click("measure")
+	cam.waitPhotos(t, 2)
+	p.wantDeleteQuestion("during the measurement", "")
+	p.wantDisabled("during the measurement", allDisabled)
+	if got, want := regionDisabled(), "create region-x measure cancel-region profile delete-profile make-jpeg"; got != want {
+		t.Errorf("during the measurement %q are disabled, want %q", got, want)
+	}
+	p.mouse("mouseMoved", 0.6, 0.6)
+	p.press("Escape", 27)
+	p.wantFields("after Escape and a move during the measurement", "3 30 10 40")
+	// The status names this page's own measurement.
+	p.passTime(time.Second)
+	p.wantPhotoNote("during the measurement", saved)
+	letGo()
+	p.waitProfileNote("after the measurement", measuredNote)
+	p.wantDisabled("after the measurement", "")
+	if got := regionDisabled(); got != "" {
+		t.Errorf("after the measurement %q are disabled", got)
+	}
+	evenResult := measuredLine(0.3, 0.4, 0.35) + "\nSave changes only the sampling region.\n[Save]"
+	// It draws nothing after the answer either.
+	p.mouse("mouseMoved", 0.7, 0.7)
+	p.mouse("mouseReleased", 0.7, 0.7)
+	p.wantFields("after a drag from before the measurement", "3 30 10 40")
+	p.wantResult("after a drag from before the measurement", evenResult)
+
+	// A drag during the measurement, and a press that is held until after it.
+	letGo = hold(t, cam)
+	p.click("measure")
+	cam.waitPhotos(t, 3)
+	p.drag(0.5, 0.5, 0.7, 0.7)
+	p.mouse("mousePressed", 0.4, 0.4)
+	letGo()
+	p.waitProfileNote("after the second measurement", measuredNote)
+	p.mouse("mouseMoved", 0.6, 0.6)
+	p.mouse("mouseReleased", 0.6, 0.6)
+	p.wantFields("after a press during the measurement", "3 30 10 40")
+	p.wantResult("after a press during the measurement", evenResult)
+
+	// Another page's photo.
+	letGo = hold(t, cam)
+	answer := ts.captureLater(captureOf("2", "obverse", false))
+	cam.waitPhotos(t, 4)
+	p.passTime(time.Second)
+	p.wantPhotoNote("during another page's photo", "A photo is being taken")
+	if got, want := regionDisabled(), "create measure make-jpeg"; got != want {
+		t.Errorf("during another page's photo %q are disabled, want %q", got, want)
+	}
+	p.wantResult("during another page's photo", evenResult)
+	letGo()
+	wantCode(t, answer, http.StatusCreated)
+	p.passTime(time.Second)
+
+	// A change that waits is sent first, and a refused one stops the measurement.
+	p.requests()
+	p.nudge("Shutter darker")
+	p.click("measure")
+	p.waitProfileNote("after a change", measuredNote)
+	p.wantRequests("after a change", "PUT /api/settings", measureOf(`{"x":0.03,"y":0.3,"w":0.1,"h":0.4}`))
+	cam.set(func() { cam.refuse = errors.New("the camera said no") })
+	p.nudge("Shutter darker")
+	p.click("measure")
+	p.waitProfileNote("after a refused change", "Not measured: the exposure could not be changed")
+	p.wantRequests("after a refused change", "PUT /api/settings")
+	cam.wantPhotos(t, 5)
+}
+
+// measuredLine is the first line of the result for an even region.
+func measuredLine(red, green, blue float64) string {
+	return fmt.Sprintf("Measured: red %.3f, green %.3f, blue %.3f, even within 0.00 stop.", red, green, blue)
+}
+
+func TestDrawOnlyAt8xOrLess(t *testing.T) {
+	t.Parallel()
+	p, _, _ := selectPage(t, nil)
+	p.click("set-region")
+	// magnify presses a level and waits until the page shows it.
+	magnify := func(label string, zoom float64, enlarged bool) {
+		t.Helper()
+		p.pressLevel(label)
+		want := fmt.Sprintf("[%v,%v]", zoom, enlarged)
+		deadline := time.Now().Add(5 * time.Second)
+		for p.js(`JSON.stringify([view.zoom, enlarged])`) != fmt.Sprintf("%q", want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("after %s the page shows %s, want %s", label, p.js(`JSON.stringify([view.zoom, enlarged])`), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	const zoomOut = "Zoom out to 5x or less to draw a region, or type the numbers."
+
+	// The test camera magnifies up to 5 times, and the page enlarges that to 10.
+	magnify("10x", 5, true)
+	p.drag(0.2, 0.2, 0.8, 0.8)
+	p.wantFields("after a drag at 10x", "3 30 10 40")
+	p.wantProfileNote("after a drag at 10x", zoomOut)
+	// Typing still works.
+	p.js(`regionFields.x.value = "4"; regionFields.x.dispatchEvent(new Event("input", { bubbles: true }))`)
+	p.wantFields("after typing at 10x", "4 30 10 40")
+
+	magnify("5x", 5, false)
+	p.drag(0.2, 0.2, 0.8, 0.8)
+	if got := p.js(`regionFields.x.value`); got == `"4"` {
+		t.Errorf("after a drag at 5x the fields are unchanged")
+	}
 }
