@@ -1,8 +1,8 @@
 # coinbench design
 
 Status: in progress. Live view, the exposure controls, the magnified view, RAW photos and
-their JPEGs work, and the page makes and deletes profiles. The rest, such as setting a
-profile's sampling region and target on the page, and calibration, is still planned.
+their JPEGs work, and the page makes and deletes profiles and sets their sampling regions.
+The rest, such as setting a profile's target on the page, and calibration, is still planned.
 
 coinbench drives a DSLR on a copy stand and turns RAW photos of coins into JPEGs
 that match each other in exposure and color. It runs on the computer the camera
@@ -377,7 +377,9 @@ file when a field is misspelled or a value is out of range.
 
 1. Choose the ISO, the aperture and a starting shutter, and create the profile. It starts
    with these three.
-2. Drag a rectangle over bare background to set the sampling region.
+2. Press `Set sampling region`, drag a rectangle over bare background or type its numbers,
+   and press `Measure`. It takes a photo that is not kept and shows the values. Then press
+   `Save`.
 3. Take a photo. Adjust the shutter and repeat until it looks right. With a profile chosen,
    the page says that the shutter differs from the profile's. The photo is taken with the
    shutter that you set, and the profile keeps its own.
@@ -404,8 +406,8 @@ tint.b = (background.b / background.g) / (card.b / card.g)
 A new sampling region is set in two steps. A measurement takes a photo that is not kept,
 measures the rectangle in the RAW file and gives the values and what a save would change.
 It saves nothing. A save then writes the rectangle to the profile. So a rectangle that was
-drawn wrong never replaces the old one at once. The page can't do this yet. The two
-requests are in "Web interface".
+drawn wrong never replaces the old one at once. The page does it in the box "Profile". The
+two requests are in "Web interface".
 
 A measurement refuses a region, in this order, when it is:
 
@@ -840,7 +842,8 @@ The box "Magnification" has a button for each magnification: the whole frame, ea
 camera offers, and one more at twice the camera's highest. That last one is the page's
 own. It asks the camera for its highest and shows the picture at twice the size, cut to
 the same box. A click on the picture puts that spot in the middle, magnified, and a click
-on the magnified picture moves there. Near an edge of the frame the camera keeps its part
+on the magnified picture moves there. While a sampling region is being selected a click
+does neither. Near an edge of the frame the camera keeps its part
 inside the frame.
 
 `GET /api/magnification` returns what live view shows and what the camera offers, such as
@@ -902,9 +905,52 @@ be used: ` and the reason, also when its file is gone. While the profiles can't 
 that instead. The picture outlines the region with a light line between two dark ones, in the
 part of the frame that it shows, also when magnified. A screen reader skips the outline, and a
 click goes through it to the picture. There is no outline before the camera has said what live
-view shows, or while the profiles can't be read. After a change of the view the old picture
-stays for about half a second while the outline has already moved, and the first frames after a
-photo at 5x can be of the whole frame.
+view shows, and none of the saved region while the profiles can't be read. After a change of
+the view the old picture stays for about half a second while the outline has already moved,
+and the first frames after a photo at 5x can be of the whole frame.
+
+`Set sampling region`, below that line, starts selecting a new region for the chosen profile.
+It shows the group "Sampling region": four fields, `Left`, `Top`, `Width` and `Height` in
+percent of the frame with one decimal, filled with the profile's region if it has one, then
+`Measure` and `Cancel`. A drag on the picture sets the fields, also on a magnified picture,
+and stops at the picture's edge. While selecting, the outline shows the fields with a dashed
+line, the cursor on the picture is a crosshair, and the line in the box still says what the
+file has. On a touch screen a drag on the picture then draws and doesn't scroll the page.
+`Take photo` uses the saved region, not the draft.
+
+`Measure` first sends the changes of the exposure that wait, as a photo does, and then
+measures the fields as "Measuring a sampling region" says. The line below the box says
+`Measuring the background`, then what was found or why it was refused. A measurement that
+passed shows its values, the settings that differed and AF as a photo's note does, and what
+`Save` would change. Nothing is saved yet. A change of the fields, by a drag or by typing,
+drops it, so `Save` always saves what the fields show. A photo doesn't. `Save` writes it to
+the profile and ends selecting, and the line below the box says what changed and whether the
+profile can take photos yet. If coinbench refuses it, such as after an edit of the file or a
+newer measurement from any page, the line says why, and you measure again.
+
+A small drag is most likely a click with a shaky hand. A press on the picture that never gets
+5 pixels from where it started changes nothing. After a measurement that passed, a larger
+drag of less than 2% of the frame either way, the smallest region that coinbench measures,
+first asks `Replace the measured region?`, with the focus on `Keep`. `Replace` puts the drag
+in the fields and drops the measurement. `Keep`, Escape and a new press on the picture leave the
+fields and the measurement as they were. The question closes with the measurement, such as on
+`Measure` or when selecting ends.
+
+A drag draws only while the picture is magnified 8 times or less, counting the page's own
+enlargement. More, and the smallest region fills much of the picture, so while selecting a
+line of its own under the hint says to zoom out, and a press there says it again. It is
+not the line below the box, so the notes of `Measure` and `Save` stay. The line empties when
+the magnification is low enough again or selecting ends. The numbers can be typed at any
+magnification.
+
+`Cancel`, Escape, another profile and `Delete profile` end selecting and save nothing. An
+Escape on a dropdown or during typing in another script ends nothing. A broken profile
+doesn't start it, and the line below the box says why. A file that breaks while selecting
+leaves the fields as they are. While the page measures, nothing can change what it asked: the
+group, the dropdown and `Delete profile` are disabled too, and Escape and a drag do nothing,
+also a drag that went on when `Measure` was pressed. After `Measure` the focus is on it
+again, so a second Enter measures again and never saves. `Save` is the next stop of the Tab
+key.
 
 Choosing a profile sets the camera's ISO, shutter and aperture to the profile's, as if you had
 chosen them in their dropdowns. A setting that the profile doesn't have stays as it is. `None`
@@ -946,18 +992,19 @@ and when the white balance could not be read. If there is no JPEG for another re
 that too. The note stays when the box hides, such as when coinbench stops during a photo. If
 coinbench stops answering, the note says that the photo may still have been saved.
 
-While a photo is taken, on every open page, the exposure controls, the magnification
-buttons, a click on the picture, `Create`, `Take photo` and `Set the profile's settings` are
-disabled. A page knows of its own photo from its request, and of another page's from `running`
+While a photo is taken, on every open page, the exposure controls, the magnification buttons, a
+click on the picture, `Create`, `Take photo`, `Set the profile's settings` and `Measure` are
+disabled. A measurement counts as a photo here, so other pages say `A photo is being taken`
+during it. A page knows of its own photo from its request, and of another page's from `running`
 in the status. Another page's photo shows as `A photo is being taken`, and a press during it as
 `Not saved: a photo is being taken`. A question about replacing a photo stays open, its buttons
 disabled until the other photo is done, and a change of the id, the side or the profile closes
-it. The photo lasts until its JPEG is saved. The coin id, the side and the profile stay
-usable. A change of the exposure that hasn't been sent yet when `Take photo` is pressed is
-sent first, and the page waits for every change on its way. If the camera refuses one, no
-photo is taken. While the shutter's dropdown shows a value that the server lists in `slow`, a
-note below `Take photo` says that the shutter is slow. The photo is taken anyway. The page
-has no shutter times of its own.
+it. The photo lasts until its JPEG is saved. The coin id, the side and the profile stay usable.
+A change of the exposure that hasn't been sent yet when `Take photo` is pressed is sent first,
+and the page waits for every change on its way. If the camera refuses one, no photo is taken.
+While the shutter's dropdown shows a value that the server lists in `slow`, a note below `Take
+photo` says that the shutter is slow. The photo is taken anyway. The page has no shutter times
+of its own.
 
 A JPEG made from a saved photo counts as a job too. While one is made, on every open page, the
 same controls are disabled, and so are `Make JPEG` and the buttons of its question. Another
