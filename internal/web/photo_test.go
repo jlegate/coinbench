@@ -1131,6 +1131,19 @@ func TestProfileListFails(t *testing.T) {
 	p.click("take-photo")
 	p.waitPhotoNote("without profiles", ts.savedBoth("1-obverse"))
 
+	// The first list that is read fills the dropdown.
+	if err := os.Remove(ts.profiles.Dir); err != nil {
+		t.Fatal(err)
+	}
+	ts.saveProfile(t, sideProfile())
+	p.passTime(time.Second)
+	if got, want := p.options(), "None, plain JPEG\nside"; got != want {
+		t.Errorf("with the folder mended the dropdown has %q, want %q", got, want)
+	}
+	if got := note(); got != "" {
+		t.Errorf("with the folder mended the page says %q, want nothing", got)
+	}
+
 	const noFolder = "profiles can't be used: neither $XDG_CONFIG_HOME nor $HOME are defined"
 	for _, tt := range []struct {
 		name string
@@ -1156,8 +1169,8 @@ func TestProfileListFails(t *testing.T) {
 			t.Errorf("%s: the page says %q, want %q", tt.name, got, want)
 		}
 	}
-	if got := p.options(); got != "None, plain JPEG" {
-		t.Errorf("the dropdown has %q, want only the first option", got)
+	if got, want := p.options(), "None, plain JPEG\nside"; got != want {
+		t.Errorf("after the lists the dropdown has %q, want %q", got, want)
 	}
 	if got := p.js("uncaught"); got != "0" {
 		t.Errorf("%s promises were not caught", got)

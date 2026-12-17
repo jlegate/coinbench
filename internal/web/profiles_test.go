@@ -70,11 +70,16 @@ func TestProfilesList(t *testing.T) {
 	noAperture.Name = "macro"
 	noAperture.Aperture = ""
 	ts.saveProfile(t, noAperture)
+	// As made by POST /api/profiles, without a region.
+	ts.saveProfile(t, profile.Profile{
+		Name:      "bare",
+		Tolerance: profile.MinTolerance,
+	})
 	if err := os.WriteFile(filepath.Join(ts.profiles.Dir, "broken.json"), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	const region = `"samplingRegion":{"x":0.03,"y":0.3,"w":0.1,"h":0.4}`
-	ts.wantProfiles(t, `{"profiles":[{"name":"broken","error":"broken.json: jsontext: unexpected EOF after offset 1"},`+
+	ts.wantProfiles(t, `{"profiles":[{"name":"bare"},{"name":"broken","error":"broken.json: jsontext: unexpected EOF after offset 1"},`+
 		`{"name":"macro","iso":"400","shutter":"1/30",`+region+`},`+
 		`{"name":"side","iso":"400","aperture":"11","shutter":"1/30",`+region+`}]}`)
 }
