@@ -39,6 +39,22 @@ h1 {
   cursor: crosshair;
 }
 
+/* The draft while a region is being selected. */
+#region.draft {
+  border-style: dashed;
+}
+
+/* A drag on the picture draws the region then, a touch doesn't scroll the
+   page, and a click doesn't magnify. */
+.selecting #frame {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.selecting #magnify-hint {
+  display: none;
+}
+
 /* A click does nothing while a photo is taken. */
 #frame.busy {
   cursor: wait;
@@ -61,6 +77,51 @@ h1 {
 #profile,
 #saved select {
   max-width: 100%;
+}
+
+#set-region,
+#region-group,
+#measure,
+#cancel-region {
+  margin-top: 0.5rem;
+}
+
+#region-group {
+  min-width: 0;
+}
+
+#region-hint,
+#zoom-note {
+  margin: 0 0 0.5rem;
+}
+
+#region-values {
+  margin: 0.5rem 0;
+}
+
+/* Two fields to a line, each with its label. The fields get narrower in a narrow window. */
+#region-fields {
+  display: grid;
+  grid-template-columns: repeat(2, auto minmax(0, 5rem));
+  justify-content: start;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+#region-fields input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* Each on a line of its own. */
+#measure,
+#cancel-region,
+#region-values span {
+  display: block;
+}
+
+#region-values .warning {
+  font-weight: bold;
 }
 
 /* Each on a line of its own, so nothing has to fit beside anything. */
@@ -93,6 +154,7 @@ h1 {
 
 /* The buttons go below it. */
 #delete-question-text,
+#region-question-text,
 #jpeg-question-text {
   display: block;
   margin-bottom: 0.5rem;
@@ -100,6 +162,7 @@ h1 {
 
 /* These can hold a long name without spaces. */
 #differs-note,
+#region-values,
 #question-text,
 #delete-question-text,
 #region-text,
@@ -134,6 +197,7 @@ h1 {
 #magnify-note,
 #question,
 #delete-question,
+#region-question,
 #region-text,
 #saved-line,
 #jpeg-question {
