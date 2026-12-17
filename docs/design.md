@@ -277,7 +277,8 @@ try it waits longer: 1 s, 2 s, 4 s, then 5 s.
 A photo is one command, and can take over 30 s at a slow shutter. Meanwhile no live view
 frame comes, but the stream stays open, and the status still answers at once and says that
 a capture runs. Other commands wait as usual. On Ctrl-C coinbench lets a photo that runs
-finish and saves it before it closes the camera, for up to 2 minutes.
+finish and saves it before it closes the camera, for up to 2 minutes. A JPEG that is being
+made from a saved photo gets the same time.
 
 A camera can refuse a change because it is still doing something else. The driver then sends
 it again after 100 ms, up to 5 times in all. The camera may have made the change all the
@@ -556,17 +557,17 @@ The real record has every profile field. It's a copy, so calibrating or editing 
 later doesn't change old photos. Its `iso`, `aperture` and `shutter` are the profile's too.
 The photo's own can differ, and are in the RAW file. The adjustment is 0 until the page has
 a control for it. Without the adjustment, coinbench would treat a photo that was made darker
-on purpose as a mistake and correct it.
+on purpose as a mistake and correct it. A JPEG made later keeps the adjustment in the record,
+whichever profile it is made with.
 
-To make a JPEG:
+To make a JPEG, name the photo, and keep the settings in its photo record or choose a saved
+profile. If there's no record, you have to choose one. It has to match the setup the photo
+was taken with. The JPEG brightness can be changed for this JPEG only. coinbench asks before
+it replaces a JPEG or a photo record. The page has no control for this yet: use
+`POST /api/jpegs`, described under "Web interface".
 
-1. Choose the photo.
-2. Keep the settings in the photo record, or choose a profile. If there's no record, you
-   have to choose one. It has to match the setup the photo was taken with.
-3. Change the JPEG brightness if you want to.
-4. Press "Make JPEG". Confirm if it replaces an existing one.
-
-coinbench then updates the photo record. It never changes the RAW file.
+coinbench then writes a new photo record, with the profile and the brightness that the JPEG
+was made with. It never changes the RAW file or the saved profile.
 
 ## Web interface
 
@@ -592,11 +593,11 @@ sharper, and the best value so far. To focus, move the camera until the number p
 | `POST`, `DELETE /api/calibration` | Start or cancel calibration |
 
 The details will settle as each part is built. Bad input returns 400. Anything that
-would overwrite a file or profile returns 409, and so does a capture while a capture is
-running. A start while a calibration is running will too.
+would overwrite a file or profile returns 409, and so does a capture or a JPEG while either
+is running. A start while a calibration is running will too.
 
-`GET /api/status` has `"running": "capture"` while a photo is taken, and no `running`
-otherwise.
+`GET /api/status` has `"running": "capture"` while a photo is taken, `"running": "jpeg"`
+while a JPEG is made from a saved photo, and no `running` otherwise.
 
 `GET /api/profiles` answers
 `{"profiles": [{"name": "20mm tube, infinity", "iso": "100", "aperture": "8", "shutter": "1/60", "samplingRegion": {"x": 0.03, "y": 0.3, "w": 0.1, "h": 0.4}}]}`,
@@ -652,6 +653,54 @@ off M is 409. If the photo fails it's 500 with the driver's reason, and if it wa
 not saved, 500 with `the photo was taken but not saved as` and the reason. A photo that has
 started is saved even when the browser leaves. A capture that waits for its turn while
 coinbench stops is 503 and never taken.
+
+A saved photo is a regular file in the output folder named `<id>-obverse` or
+`<id>-reverse`, a dot, and any ending but `jpg`, `jpeg` or `json` in any case. So it works
+for any camera's RAW files. Folders, links and coinbench's temporary files are not photos,
+and nor is a name that a coin id couldn't give, such as one with `..`. A photo's JPEG is
+exactly `<name>.jpg` and its record `<name>.json`. A file such as `123-obverse.JPG` is left
+alone.
+
+`GET /api/photos` answers 200 with the folder and its saved photos, sorted by name, such as
+`{"folder": "/home/me/photos", "photos": [{"file": "123-obverse.cr2", "jpeg": true, "profile": "side", "jpegLevel": 0.45}]}`.
+`jpeg` is there when something is named like the photo's JPEG. `profile` and `jpegLevel` are
+from the photo record, and left out without one. A record that can't be loaded gives the
+reason in `recordError`. When two photos share a name, such as `123-obverse.cr2` and
+`123-obverse.png`, each has the other in `sameName`. A folder that isn't there yet gives an
+empty list, and one that can't be read is 500 with the reason. It needs no camera and opens
+no photo.
+
+`POST /api/jpegs` takes
+`{"file": "123-obverse.cr2", "profile": "side", "jpegLevel": 0.5, "replace": false}`, where
+only `file` is needed. It makes the photo's JPEG and photo record, and needs no camera.
+
+- With `profile`, the saved profile of that name is used as it is now. Without it, the copy
+  in the photo record is used. A photo without a record needs a profile.
+- `jpegLevel`, above 0 and at most 1, replaces the profile's for this JPEG and its record.
+  The saved profile is never written.
+- The adjustment comes from the photo record, if it can be loaded, and is 0 otherwise.
+
+It answers 201 with
+`{"file": "123-obverse.cr2", "jpeg": "123-obverse.jpg", "folder": "/home/me/photos", "profile": "side", "jpegLevel": 0.5, "exposureError": 0.1}`,
+`"large": true` when the error is large, and the reason in `recordError` when the JPEG was
+saved but its record wasn't.
+
+A bad request, file name, profile or `jpegLevel` is 400, and so is a photo without a record
+and without a profile, or with a record that can't be loaded or has no target or sampling
+region yet. A name that isn't one of the saved photos is 404, so a name can never reach
+outside the folder. A running capture or JPEG is 409 with `running`. Without `replace`, an
+existing JPEG is 409 with `"exists": "123-obverse.jpg"`, and a photo record without its JPEG
+is 409 with `"exists": "123-obverse.json"`. Two photos with one name are 409 with the reason
+and `sameName`, and get no JPEG until one is moved away, since they would share one JPEG and
+one record. A photo that can't be made into a JPEG with that profile and adjustment is 422
+with the reason, and `clipped` or `exposureError` when they are known. A folder, photo or
+profile file that can't be read, and a file that can't be removed or saved, are 500.
+
+The new JPEG is made before anything in the folder changes, so after a 400, 404, 409 or 422
+the old JPEG and record are as they were. Then the old record is removed, the JPEG saved
+and the new record saved, so a record is never beside another JPEG than its own. If the
+JPEG can't be saved, the old record is written back, and the answer says what is still
+there.
 
 The exposure controls are a dropdown each for the ISO, the shutter and the aperture, with the
 camera's own names for the values. Two buttons beside each go to the next darker or brighter
