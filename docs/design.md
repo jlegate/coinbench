@@ -623,11 +623,16 @@ a control for it. Without the adjustment, coinbench would treat a photo that was
 on purpose as a mistake and correct it. A JPEG made later keeps the adjustment in the record,
 whichever profile it is made with.
 
-To make a JPEG, name the photo, and keep the settings in its photo record or choose a saved
-profile. If there's no record, you have to choose one. It has to match the setup the photo
-was taken with. The JPEG brightness can be changed for this JPEG only. coinbench asks before
-it replaces a JPEG or a photo record. The page has no control for this yet: use
-`POST /api/jpegs`, described under "Web interface".
+To make a JPEG, choose the photo in the box "Saved photos" on the page, keep
+`As in the photo record` or choose a saved profile, and press `Make JPEG`. If there's no
+record, you have to choose a profile. It has to match the setup the photo was taken with. The
+JPEG brightness can be changed for this JPEG only. coinbench asks before it replaces a JPEG or
+a photo record. Other programs can use `POST /api/jpegs`, described under "Web interface".
+
+A saved profile is used as it is now. If its sampling region has moved since the photo was
+taken, the new place is measured in the old photo, which is right only if that place is bare
+background in the old photo too. coinbench can't check that. A photo record keeps the region
+that its JPEG was made with.
 
 coinbench then writes a new photo record, with the profile and the brightness that the JPEG
 was made with. It never changes the RAW file or the saved profile.
@@ -884,12 +889,12 @@ that isn't open or has had no frame yet returns 404, and a frame that can't be r
 never asks the camera, so it answers at once while the camera is busy.
 
 The box "Profile", below the magnification, has a dropdown with the profiles that starts with
-`None, plain JPEG`. While a camera is connected and the page isn't paused, the page reads the
-profiles every second, also during a photo, so an edit of a profile's file shows within about a
-second. Only the names in the dropdown are from the first list that could be read. If the
-profiles can't be read, the page keeps what it last read, and photos without a profile still
-work. The line below the box then says why, once, also after another choice, and is emptied
-when they can be read again.
+`None, plain JPEG`. While coinbench answers, the page reads the profiles every second, also
+without a camera, on a paused page and during a photo, so an edit of a profile's file shows
+within about a second. Only the names in the dropdowns are from the first list that could be
+read. If the profiles can't be read, the page keeps what it last read, and photos without a
+profile still work. The line below the box then says why, once, also after another choice, and
+is emptied when they can be read again.
 
 While a profile is chosen, a line in the box says what its file has: `Sampling region: left 3%,
 top 30%, width 10%, height 40% of the frame.`, `No sampling region yet.`, or `This profile can't
@@ -925,7 +930,8 @@ way. The camera keeps its settings. Other open pages have the old list until the
 again.
 
 Some of these buttons move the focus to another one. So a held Enter presses a button in this
-box, or `Take photo`, only once, and can't go on to make or delete a profile or take a photo.
+box, in "Saved photos", or `Take photo`, only once, and can't go on to make or delete a
+profile, take a photo or answer a question about a JPEG.
 
 The box "Photo", below that, has the coin id, obverse or reverse, and `Take photo`. Enter in
 the id field takes the photo too. The photo is taken with the camera's settings as they are,
@@ -952,6 +958,56 @@ sent first, and the page waits for every change on its way. If the camera refuse
 photo is taken. While the shutter's dropdown shows a value that the server lists in `slow`, a
 note below `Take photo` says that the shutter is slow. The photo is taken anyway. The page
 has no shutter times of its own.
+
+A JPEG made from a saved photo counts as a job too. While one is made, on every open page, the
+same controls are disabled, and so are `Make JPEG` and the buttons of its question. Another
+page's JPEG shows as `A JPEG is being made`, and a press of `Take photo` during it as
+`Not saved: a JPEG is being made`.
+
+The box "Saved photos", below the box "Photo", shows whenever coinbench answers, also without a camera
+and on a paused page. It hides only when coinbench stops, and the note below it stays. It has,
+each on a line of its own:
+
+- `Photo`, a dropdown of the saved photos, starting with `Choose a photo`.
+- A line that says what the chosen photo has, such as
+  `JPEG made with the profile side, background at 0.45`,
+  `A JPEG without a photo record. coinbench doesn't know what it was made with.`,
+  `No JPEG yet`, `No JPEG, only a photo record for the profile side`, why its record can't be
+  read, or that two files share its name. With no photos it says `No saved photos in` and the
+  folder, and with a list that can't be read, why.
+- `Profile for the JPEG`, a dropdown with `Choose a profile`, `As in the photo record`, and the
+  saved profiles. It is a dropdown of its own, as the one in "Profile" sets the camera and
+  hides without one. Creating or deleting a profile changes both.
+- `Background brightness in the JPEG`, a number field for the JPEG level, from 0.01 to 1 with
+  any number of decimals. Empty keeps the profile's, and the page never fills it in. A mouse
+  wheel turn over the field takes the focus from it, so the browser can't change the number
+  as the page scrolls. The arrow keys still change it, as in any number field. The browser
+  checks the number before anything is sent, and says what is wrong.
+- `Make JPEG`, which Enter in the field presses too.
+
+Choosing a photo with a photo record that can be loaded chooses `As in the photo record`.
+For any other photo that entry can't be chosen, and the profile last chosen in this box is
+chosen again, so for a row of photos without records a profile is chosen once. Before the
+first choice, and after that profile is deleted, `Choose a profile` shows. Choosing a photo
+empties the brightness field, as a brightness is for one JPEG. `Make JPEG` without a photo or
+a profile sends nothing, and the note below the box says what to choose.
+
+If the JPEG or a photo record without its JPEG is there already, the page asks first, names
+the file, the profile and the brightness if one was typed, and the focus goes to `Keep it`.
+For a JPEG without a record it adds that coinbench can't make the old one again, and for a
+record that can't be read that it is replaced too. `Keep it` gives the focus back to
+`Make JPEG`. A change of the photo, the profile or the brightness closes the question, and so
+do deleting a profile and coinbench stopping.
+
+The note below the box says `Making the JPEG` until the answer, so the same answer twice is
+read out twice. Then it names the JPEG, the photo, the folder and the background's level, how
+far the photo's background was from the profile's target, and warns when that is a lot. It
+gives the server's reason when nothing was made. After this page's JPEG the focus goes back to
+the control that had it, or to `Make JPEG` if that control has gone, such as `Replace it`.
+
+The page reads the list of saved photos whenever the box shows, also when coinbench comes back,
+after each of its photos that saved a file, and after each `Make JPEG`. It keeps the chosen photo and profile while they are
+there. Another page's photos show after a reload.
 
 There's no login. The server only listens on 127.0.0.1, and it checks the `Host`,
 `Origin` and `Sec-Fetch-Site` headers, since any website open in the same browser could
