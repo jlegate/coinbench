@@ -358,6 +358,11 @@ folder, which is normally `~/.config`.
 needs room below clipping in the RAW file, but should still look white in the JPEG.
 The page warns if the target is less than one stop below clipping.
 
+`jpegLevel` is how bright the sampling region comes out in every JPEG, whatever the
+photo's exposure: the gain is `jpegLevel` over the region's measured green. Both numbers
+were chosen for the place of the region, and the background is rarely even. So a new
+sampling region carries `target` and `jpegLevel` over (see "Measuring a sampling region").
+
 The values above are examples.
 
 You can save a profile before it's finished. Zero means "not set yet" for the sampling
@@ -381,7 +386,8 @@ file when a field is misspelled or a value is out of range.
 6. Take a photo of the card. coinbench works out the tint from it.
 
 coinbench accepts a sampling region that gets gradually brighter or darker. It refuses
-one with a shadow, a coin edge or clipped pixels in it.
+one with a shadow, a coin edge or clipped pixels in it, as far as it can tell (see
+"Measuring a sampling region").
 
 Steps 5 and 6 are optional, but a white background usually isn't neutral. Many papers
 have brighteners that make them slightly blue, and treating that as neutral turns the
@@ -392,6 +398,63 @@ the page says so.
 tint.r = (background.r / background.g) / (card.r / card.g)
 tint.b = (background.b / background.g) / (card.b / card.g)
 ```
+
+### Measuring a sampling region
+
+A new sampling region is set in two steps. A measurement takes a photo that is not kept,
+measures the rectangle in the RAW file and gives the values and what a save would change.
+It saves nothing. A save then writes the rectangle to the profile. So a rectangle that was
+drawn wrong never replaces the old one at once. The page can't do this yet. The two
+requests are in "Web interface".
+
+A measurement refuses a region, in this order, when it is:
+
+1. Under 2% of the frame either way. This is checked before the photo.
+2. Too small for the camera's photos. The region is split into 8 by 8 tiles, and each
+   tile needs at least 16 green pixels.
+3. Clipped: a pixel is at the limit. Use a faster shutter or move the region.
+4. Too dark: a color is more than 10 stops below clipping. These two are the rules that a
+   photo's JPEG has.
+5. Not even. coinbench averages the green of each tile and fits a flat, tilted plane
+   through the 64 averages. The region is refused when a tile is more than 0.1 stop from
+   the plane, or when parts of it are near black.
+
+Light that changes in a straight line lies on the plane and passes however steep it is.
+Light that falls off in a curve leaves a little, typically a few hundredths of a stop. A
+coin's rim or a sheet's corner moves a few tiles far more.
+
+What this doesn't catch:
+
+- A small thing at the edge of the region counts nearly in full, but a straight edge
+  through its middle is partly taken up by the plane. A step of up to about a quarter stop
+  there can pass.
+- The edge of a soft shadow often passes.
+- A region that lies wholly on a coin or wholly in an even shadow.
+
+So look at the outline and the numbers before you save.
+
+When the profile already has a sampling region and a target or a JPEG level, the same
+photo measures the old region too, with the same checks except the 2%. Both numbers are
+multiplied by the new region's green over the old one's and rounded to four decimals, so
+photos stay as bright as before. A number that is 0 stays 0. The measurement is refused,
+and says what helps, when:
+
+- The old region fails a check. Change the shutter if it is clipped or too dark, take away
+  what lies in it if it is not even. One that is too small for the camera's photos can't be
+  checked.
+- The JPEG level would go over 1, or the target reach 1. Choose a darker place, or lower
+  the number in the file first.
+- A number above 0 would round to 0, which means "not set". Choose a brighter place.
+
+When none of that helps, write the new region into the profile's file by hand.
+
+Measure under the profile's own light: the carry-over trusts one photo for the ratio
+between the two places. It keeps the brightness, not exactly the color. The white balance
+is measured in the region too, so a light whose color differs between the two places
+changes the coin's color a little.
+
+A save writes only the measurement that coinbench keeps, and only while the profile's file
+has the same values as when it was measured. Otherwise it asks you to measure again.
 
 ### Calibrating
 
@@ -590,14 +653,17 @@ sharper, and the best value so far. To focus, move the camera until the number p
 | `GET /api/profiles` | List the profiles with their camera settings and sampling regions |
 | `POST /api/profiles` | Make a profile with the camera's settings |
 | `DELETE /api/profiles/{name}` | Delete a profile |
+| `POST /api/profiles/{name}/measurements` | Measure a new sampling region in a photo that is not kept |
+| `PUT /api/profiles/{name}/region` | Save a measured sampling region in the profile |
 | `POST`, `DELETE /api/calibration` | Start or cancel calibration |
 
 The details will settle as each part is built. Bad input returns 400. Anything that
-would overwrite a file or profile returns 409, and so does a capture or a JPEG while either
-is running. A start while a calibration is running will too.
+would overwrite a file or profile returns 409, and so does a capture, a measurement or a
+JPEG while one of them is running. A start while a calibration is running will too.
 
-`GET /api/status` has `"running": "capture"` while a photo is taken, `"running": "jpeg"`
-while a JPEG is made from a saved photo, and no `running` otherwise.
+`GET /api/status` has `"running": "capture"` while a photo is taken, also one for a
+measurement, `"running": "jpeg"` while a JPEG is made from a saved photo, and no `running`
+otherwise.
 
 `GET /api/profiles` answers
 `{"profiles": [{"name": "20mm tube, infinity", "iso": "100", "aperture": "8", "shutter": "1/60", "samplingRegion": {"x": 0.03, "y": 0.3, "w": 0.1, "h": 0.4}}]}`,
@@ -619,6 +685,41 @@ is busy or not ready, it's 503. Nothing is saved then.
 `DELETE /api/profiles/{name}` answers 204. A profile that isn't there is 404, a bad name 400,
 and a file that can't be removed 500. It doesn't need a camera or open the file, so a broken
 profile can be deleted.
+
+`POST /api/profiles/{name}/measurements` takes `{"x": 0.01, "y": 0.02, "w": 0.12, "h": 0.2}`,
+a region in fractions of the frame. The four numbers are rounded to four decimals first,
+and the rounded region is the one that is measured and saved. It needs no target, so a
+profile made on the page can be measured. Before the photo: no profile folder is 500, a bad
+name 400, a profile that isn't there 404, a broken one 400 and a file that can't be read 500.
+A region that isn't four numbers, is outside the frame or is under 2% of the frame either
+way is 400. Then it takes a photo with the camera's settings as they are, as a capture
+does, with the same answers: 409 with `running` while a job runs, 503 without a camera or
+when coinbench is stopping, 409 off M, and 500 when the photo fails or is no RAW file. The
+photo is measured and dropped. Nothing is written, neither the profile nor a photo.
+
+A region that passes is 200 with
+`{"measurement": "<id>", "region": {"x": 0.01, "y": 0.02, "w": 0.12, "h": 0.2}, "red": 0.213, "green": 0.402, "blue": 0.297, "uneven": 0.03}`,
+with `uneven` in stops, and `af` and `differs` as in a capture's answer. When a target and a
+JPEG level are carried over, it also has
+`"carryOver": {"stops": -0.19, "oldTarget": 0.31, "target": 0.272, "oldJPEGLevel": 0.45, "jpegLevel": 0.395}`,
+where `stops` is how much brighter the new place is than the old one. It is left out when
+the rounded numbers are what the old ones round to, or when the region rounds to the old
+one. A refused region is 200 too, with `refused` and the
+reason, the region, and the values that were measured, but no `measurement`.
+
+coinbench keeps only the newest measurement that passed, in memory, with a random id. A
+newer one from any page, for any profile, replaces it, and a restart forgets it.
+
+`PUT /api/profiles/{name}/region` takes `{"measurement": "<id>"}`. It saves the kept
+measurement's region, target and JPEG level in the profile, and leaves the other fields as
+they are. It answers 200 with
+`{"region": {"x": 0.01, "y": 0.02, "w": 0.12, "h": 0.2}, "target": 0.272, "jpegLevel": 0.395}`,
+and with `notReady` and the reason when photos still can't be taken with the profile. Then
+the measurement is forgotten, so a second save of it is refused. No id is 400. An id that
+isn't the kept one, or belongs to another profile, is 409 and says to measure again. So is
+a profile whose file has other values than when it was measured. A profile that was
+deleted since is 404, a broken one 400, and a file that can't be read or saved 500. The
+file is as before after each of these. It needs no camera and runs during a photo.
 
 `POST /api/captures` takes
 `{"id": "123", "side": "obverse", "profile": "20mm tube, infinity", "replace": false}`, where
