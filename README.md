@@ -83,7 +83,7 @@ is there already, the page asks whether to replace it, with its JPEG and its pho
 While a photo is taken, the exposure and magnification controls are greyed on every open
 page. While the shutter is slower than 1 s, a note below the button says so, and the photo
 is still taken.
-Ctrl-C during a photo lets it finish and saves it first.
+Ctrl-C during a photo or a JPEG lets it finish and saves it first.
 
 Each photo also gets a JPEG beside the RAW file, with the same name. With
 `None, plain JPEG` chosen under `Profile`, it has the white balance that the camera is set
@@ -100,6 +100,15 @@ as they are, and the page says afterwards what differed.
 Beside each corrected JPEG, coinbench saves a photo record, `<id>-<side>.json`. It holds a
 copy of the profile, so you can still see what the JPEG was made with after the profile
 changes. A plain JPEG has none.
+
+To make a JPEG again from a saved photo, such as with a profile that was changed, choose the
+photo in the box "Saved photos" and press `Make JPEG`. This works without a camera. A photo
+with a photo record starts with `As in the photo record`. For a photo without one, choose a
+profile: it stays chosen for the next photos. `Background brightness in the JPEG` takes a
+number from 0.01 to 1, the same as `jpegLevel` in the profile's file, for this JPEG only.
+Leave it empty to keep the profile's. The page asks before it replaces a JPEG or a photo
+record, and says when the old JPEG has no record and so can't be made again. coinbench never
+changes the RAW file or the saved profile, and writes a new photo record with what it used.
 
 To make a profile, type its name under `New profile` and press `Create`. It starts with the
 camera's ISO, shutter and aperture. It can't take photos until it has a target and a sampling

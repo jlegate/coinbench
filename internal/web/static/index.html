@@ -92,6 +92,36 @@
       <!-- Outside the box, like the profile's note. -->
       <p id="photo-note" role="status"></p>
     </form>
+    <form id="saved-form">
+      <!-- Shows while coinbench answers, also without a camera. -->
+      <fieldset id="saved" hidden>
+        <legend>Saved photos</legend>
+        <label for="saved-photo">Photo</label>
+        <!-- The script adds the saved photos. -->
+        <select id="saved-photo" autocomplete="off">
+          <option value="">Choose a photo</option>
+        </select>
+        <!-- What the chosen photo has. -->
+        <p id="saved-line" role="status"></p>
+        <label for="jpeg-profile">Profile for the JPEG</label>
+        <!-- The script adds the saved profiles. No profile's name is empty or has a slash. -->
+        <select id="jpeg-profile" autocomplete="off">
+          <option value="">Choose a profile</option>
+          <option value="/record" disabled>As in the photo record</option>
+        </select>
+        <label for="jpeg-level">Background brightness in the JPEG</label>
+        <input id="jpeg-level" type="number" min="0.01" max="1" step="any" autocomplete="off" aria-describedby="jpeg-level-hint">
+        <span id="jpeg-level-hint">From 0.01 to 1. Empty keeps the profile's.</span>
+        <button id="make-jpeg">Make JPEG</button>
+        <p id="jpeg-question" hidden>
+          <span id="jpeg-question-text"></span>
+          <button id="jpeg-replace" type="button" aria-describedby="jpeg-question-text">Replace it</button>
+          <button id="jpeg-keep" type="button" aria-describedby="jpeg-question-text">Keep it</button>
+        </p>
+      </fieldset>
+      <!-- Outside the box, like the photo's note. -->
+      <p id="saved-note" role="status"></p>
+    </form>
   </div>
   <div id="view">
     <!-- Clips the picture when the page enlarges it. -->

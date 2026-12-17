@@ -47,17 +47,34 @@ h1 {
 #exposure,
 #magnify,
 #profiles,
-#photo {
+#photo,
+#saved {
   margin: 1rem 0;
 }
 
 /* A long name doesn't make the box wider than its place. */
-#profiles {
+#profiles,
+#saved {
   min-width: 0;
 }
 
-#profile {
+#profile,
+#saved select {
   max-width: 100%;
+}
+
+/* Each on a line of its own, so nothing has to fit beside anything. */
+#saved label,
+#saved select,
+#jpeg-level,
+#jpeg-level-hint,
+#make-jpeg {
+  display: block;
+}
+
+#saved label,
+#make-jpeg {
+  margin-top: 0.5rem;
 }
 
 /* On one line also in a narrow window, where the field gets narrower. */
@@ -75,7 +92,8 @@ h1 {
 }
 
 /* The buttons go below it. */
-#delete-question-text {
+#delete-question-text,
+#jpeg-question-text {
   display: block;
   margin-bottom: 0.5rem;
 }
@@ -86,7 +104,10 @@ h1 {
 #delete-question-text,
 #region-text,
 #profile-note,
-#photo-note {
+#photo-note,
+#saved-line,
+#jpeg-question-text,
+#saved-note {
   overflow-wrap: anywhere;
 }
 
@@ -113,7 +134,9 @@ h1 {
 #magnify-note,
 #question,
 #delete-question,
-#region-text {
+#region-text,
+#saved-line,
+#jpeg-question {
   margin: 0.5rem 0 0;
 }
 
@@ -134,15 +157,18 @@ h1 {
 }
 
 #profile-note,
-#photo-note {
+#photo-note,
+#saved-note {
   margin: 0 0 1rem;
 }
 
-#photo-note span {
+#photo-note span,
+#saved-note span {
   display: block;
 }
 
-#photo-note .warning {
+#photo-note .warning,
+#saved-note .warning {
   font-weight: bold;
 }
 
