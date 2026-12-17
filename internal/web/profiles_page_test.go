@@ -735,6 +735,11 @@ func TestDeleteOnThePage(t *testing.T) {
 	p.pressEnter()
 	p.waitProfileNote("after Delete it", "Deleted the profile side")
 	p.wantRequests("after Delete it", "DELETE /api/profiles/side")
+	// The next list leaves the note.
+	p.passTime(time.Second)
+	if got := p.profileNote(); got != "Deleted the profile side" {
+		t.Errorf("a second after Delete it the note says %q, want %q", got, "Deleted the profile side")
+	}
 	p.wantProfile("after Delete it", "")
 	p.wantFlag("after Delete it", "")
 	p.wantDeleteQuestion("after Delete it", "")

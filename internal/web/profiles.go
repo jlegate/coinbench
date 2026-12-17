@@ -20,16 +20,20 @@ type profilesResponse struct {
 	Profiles []listedProfile `json:"profiles"`
 }
 
-// listedProfile is a profile's name and its camera settings. One that the
-// profile doesn't have is left out.
+// listedProfile is a profile's name, its camera settings and its sampling
+// region. One that the profile doesn't have is left out. A broken profile has
+// its name and the reason.
 type listedProfile struct {
-	Name     string `json:"name"`
-	ISO      string `json:"iso,omitempty"`
-	Aperture string `json:"aperture,omitempty"`
-	Shutter  string `json:"shutter,omitempty"`
+	Name           string         `json:"name"`
+	ISO            string         `json:"iso,omitempty"`
+	Aperture       string         `json:"aperture,omitempty"`
+	Shutter        string         `json:"shutter,omitempty"`
+	SamplingRegion profile.Region `json:"samplingRegion,omitzero"`
+	Error          string         `json:"error,omitempty"`
 }
 
-// listProfiles answers with the saved profiles and their camera settings.
+// listProfiles answers with the saved profiles, their camera settings and
+// their sampling regions.
 func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 	if s.profilesErr != nil {
 		writeError(w, http.StatusInternalServerError, s.profilesErr)
@@ -42,20 +46,25 @@ func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 	listed := []listedProfile{} // null without it
 	for _, name := range names {
-		// On an error p is empty, so a broken profile is listed by its name
-		// alone. A photo with it gets the reason.
-		p, _ := s.profiles.Load(name)
-		listed = append(listed, newListedProfile(name, p))
+		// On an error p is empty, so a broken profile has only its name and
+		// the reason.
+		p, err := s.profiles.Load(name)
+		item := newListedProfile(name, p)
+		if err != nil {
+			item.Error = err.Error()
+		}
+		listed = append(listed, item)
 	}
 	writeJSON(w, http.StatusOK, profilesResponse{Profiles: listed})
 }
 
 func newListedProfile(name string, p profile.Profile) listedProfile {
 	return listedProfile{
-		Name:     name,
-		ISO:      p.ISO,
-		Aperture: p.Aperture,
-		Shutter:  p.Shutter,
+		Name:           name,
+		ISO:            p.ISO,
+		Aperture:       p.Aperture,
+		Shutter:        p.Shutter,
+		SamplingRegion: p.SamplingRegion,
 	}
 }
 

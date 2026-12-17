@@ -9,6 +9,7 @@ h1 {
 
 /* As wide whatever the size of the camera's frames, which can change with the magnification. */
 #frame {
+  position: relative;
   max-width: 66rem;
   overflow: hidden;
 }
@@ -17,6 +18,17 @@ h1 {
   width: 100%;
   /* No gap below the picture. "display: block" would show a hidden picture. */
   vertical-align: top;
+}
+
+/* A light line between two dark ones shows on any background. A click goes
+   through to the picture. */
+#region {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid white;
+  outline: 1px solid black;
+  box-shadow: inset 0 0 0 1px black;
+  pointer-events: none;
 }
 
 #frame.can-magnify {
@@ -72,6 +84,7 @@ h1 {
 #differs-note,
 #question-text,
 #delete-question-text,
+#region-text,
 #profile-note,
 #photo-note {
   overflow-wrap: anywhere;
@@ -99,7 +112,8 @@ h1 {
 #cant-magnify,
 #magnify-note,
 #question,
-#delete-question {
+#delete-question,
+#region-text {
   margin: 0.5rem 0 0;
 }
 

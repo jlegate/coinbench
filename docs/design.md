@@ -111,6 +111,7 @@ Measured on a T3i with firmware 1.0.2:
 | | |
 |---|---|
 | Sensor | 5184x3456 pixels. Live view at 1x shows all of it |
+| RAW frame | LibRaw's frame is 5202x3464 at 142,52 on the sensor. The picture that live view shows starts 10 pixels right of and 4 below its corner, and ends 8 and 4 short of its end. So a place in live view is off by up to 10 pixels in the RAW file, 0.2% of the frame |
 | Live view | 1056x704 JPEG, 22 to 27 frames per second. The first frame takes about 1.4 s |
 | Magnified view | 1024x680 at 5x, a fifth of the frame each way. Asking for 10x returns the same picture |
 | Magnified position | Top left corner of the area, in sensor pixels. The picture starts within about 15 pixels of it |
@@ -344,7 +345,7 @@ folder, which is normally `~/.config`.
 
 | Field | Meaning |
 |---|---|
-| `samplingRegion` | Where to measure the background, as fractions of the frame |
+| `samplingRegion` | Where to measure the background, as fractions of the frame. The page outlines it on live view, whose frame can differ from the RAW file's by a few pixels |
 | `target` | How bright the background should be in the RAW file (green) |
 | `jpegLevel` | How bright it should be in the JPEG, in linear light |
 | `tint` | The background's red and blue relative to the grey card. 1 is neutral |
@@ -585,7 +586,7 @@ sharper, and the best value so far. To focus, move the camera until the number p
 | `POST`, `DELETE /api/highlights` | Start or cancel a highlight check |
 | `GET /api/photos` | List saved photos |
 | `POST /api/jpegs` | Make a JPEG from a saved RAW file |
-| `GET /api/profiles` | List the profiles with their camera settings |
+| `GET /api/profiles` | List the profiles with their camera settings and sampling regions |
 | `POST /api/profiles` | Make a profile with the camera's settings |
 | `DELETE /api/profiles/{name}` | Delete a profile |
 | `POST`, `DELETE /api/calibration` | Start or cancel calibration |
@@ -598,11 +599,12 @@ running. A start while a calibration is running will too.
 otherwise.
 
 `GET /api/profiles` answers
-`{"profiles": [{"name": "20mm tube, infinity", "iso": "100", "aperture": "8", "shutter": "1/60"}]}`,
-sorted by name. A setting that the profile doesn't have is left out, and a broken profile has
-only its name. A folder that can't be read is 500 with the reason. coinbench starts also
-when it can't work out where that folder is. It then prints why, and everything that needs a
-profile is 500 with that reason.
+`{"profiles": [{"name": "20mm tube, infinity", "iso": "100", "aperture": "8", "shutter": "1/60", "samplingRegion": {"x": 0.03, "y": 0.3, "w": 0.1, "h": 0.4}}]}`,
+sorted by name. A setting or a region that the profile doesn't have is left out. A broken
+profile has its name and the reason, such as `{"name": "side", "error": "side.json: ..."}`.
+It asks the camera nothing. A folder that can't be read is 500 with the reason. coinbench
+starts also when it can't work out where that folder is. It then prints why, and everything
+that needs a profile is 500 with that reason.
 
 `POST /api/profiles` takes `{"name": "20mm tube, infinity"}`, drops spaces around the name,
 and saves a profile with the camera's ISO, shutter and aperture and the smallest tolerance.
@@ -732,9 +734,22 @@ that isn't open or has had no frame yet returns 404, and a frame that can't be r
 never asks the camera, so it answers at once while the camera is busy.
 
 The box "Profile", below the magnification, has a dropdown with the profiles that starts with
-`None, plain JPEG`. The page reads the profiles once, when it opens. If it can't, a line below
-the box says why and to load the page again, and photos without a profile still work. After an
-edit of a profile's file, the page has the old settings until it is loaded again.
+`None, plain JPEG`. While a camera is connected and the page isn't paused, the page reads the
+profiles every second, also during a photo, so an edit of a profile's file shows within about a
+second. Only the names in the dropdown are from the first list that could be read. If the
+profiles can't be read, the page keeps what it last read, and photos without a profile still
+work. The line below the box then says why, once, also after another choice, and is emptied
+when they can be read again.
+
+While a profile is chosen, a line in the box says what its file has: `Sampling region: left 3%,
+top 30%, width 10%, height 40% of the frame.`, `No sampling region yet.`, or `This profile can't
+be used: ` and the reason, also when its file is gone. While the profiles can't be read it says
+that instead. The picture outlines the region with a light line between two dark ones, in the
+part of the frame that it shows, also when magnified. A screen reader skips the outline, and a
+click goes through it to the picture. There is no outline before the camera has said what live
+view shows, or while the profiles can't be read. After a change of the view the old picture
+stays for about half a second while the outline has already moved, and the first frames after a
+photo at 5x can be of the whole frame.
 
 Choosing a profile sets the camera's ISO, shutter and aperture to the profile's, as if you had
 chosen them in their dropdowns. A setting that the profile doesn't have stays as it is. `None`

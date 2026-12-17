@@ -584,11 +584,12 @@ func TestChangeRightBeforeThePhoto(t *testing.T) {
 
 	// The change's own timer comes due.
 	p.send()
-	p.wantRequests("after the change's timer", "GET /api/status", "GET /api/settings", "GET /api/magnification")
+	p.wantRequests("after the change's timer", "GET /api/status", "GET /api/settings", "GET /api/magnification", "GET /api/profiles")
 	p.waitExposure("after the change's timer", "100 1/90 8", "")
 	p.choose("shutter=1/125")
 	p.send()
-	p.wantRequests("after another change", "GET /api/status", "GET /api/settings", "GET /api/magnification", "PUT /api/settings")
+	p.wantRequests("after another change", "GET /api/status", "GET /api/settings", "GET /api/magnification", "GET /api/profiles",
+		"PUT /api/settings")
 	cam.waitValue(t, camera.Shutter, "1/125")
 
 	// A change on its way when the button is pressed.
@@ -690,7 +691,8 @@ func TestPageDuringALongPhoto(t *testing.T) {
 	p.wantShows("during the photo", watching)
 	p.waitExposure("during the photo", "[100] [1/60] [8]", "")
 	p.wantRequests("during the photo", `POST /api/captures {"id":"1","side":"obverse"}`,
-		"GET /api/status", "GET /api/status", "GET /api/status", "GET /api/status", "GET /api/status")
+		"GET /api/status", "GET /api/profiles", "GET /api/status", "GET /api/profiles", "GET /api/status", "GET /api/profiles",
+		"GET /api/status", "GET /api/profiles", "GET /api/status", "GET /api/profiles")
 
 	letGo()
 	waitFor(t, "the controls", func() bool {
@@ -698,7 +700,7 @@ func TestPageDuringALongPhoto(t *testing.T) {
 	})
 	p.wantFocus("after the photo", "take-photo")
 	p.passTime(time.Second)
-	p.wantRequests("after the photo", "GET /api/status", "GET /api/settings", "GET /api/magnification")
+	p.wantRequests("after the photo", "GET /api/status", "GET /api/settings", "GET /api/magnification", "GET /api/profiles")
 }
 
 func TestPhotoFromAnotherPage(t *testing.T) {
@@ -775,7 +777,7 @@ func TestPressDuringAnotherPagesPhoto(t *testing.T) {
 	p.waitPhotoNote("after the press", "Not saved: a photo is being taken")
 	p.wantDisabled("after the press", allDisabled)
 	p.passTime(time.Second)
-	p.wantRequests("after the press and an update", `POST /api/captures {"id":"2","side":"obverse"}`, "GET /api/status")
+	p.wantRequests("after the press and an update", `POST /api/captures {"id":"2","side":"obverse"}`, "GET /api/status", "GET /api/profiles")
 	p.wantDisabled("after an update", allDisabled)
 	p.wantPhotoNote("after an update", "Not saved: a photo is being taken")
 
@@ -931,7 +933,7 @@ func TestPageOpenedDuringAPhoto(t *testing.T) {
 	if got := p.js(`document.getElementById("take-photo").disabled`); got != "true" {
 		t.Errorf("during the photo the button's disabled is %s, want true", got)
 	}
-	p.wantRequests("during the photo", "GET /api/profiles", "GET /api/status")
+	p.wantRequests("during the photo", "GET /api/status", "GET /api/profiles")
 
 	letGo()
 	wantCode(t, answer, http.StatusCreated)
@@ -1112,7 +1114,7 @@ func TestProfileListFails(t *testing.T) {
 	note := func() string {
 		return unquote(t, p.js(`document.getElementById("profile-note").innerText`))
 	}
-	want := fmt.Sprintf("Only plain JPEGs: open %s: not a directory. Load the page again to retry.", ts.profiles.Dir)
+	want := fmt.Sprintf("The profiles can't be read: open %s: not a directory", ts.profiles.Dir)
 	waitFor(t, "the reason", func() bool { return note() != "" })
 	if got := note(); got != want {
 		t.Errorf("the page says %q, want %q", got, want)
@@ -1129,6 +1131,19 @@ func TestProfileListFails(t *testing.T) {
 	p.click("take-photo")
 	p.waitPhotoNote("without profiles", ts.savedBoth("1-obverse"))
 
+	// The first list that is read fills the dropdown.
+	if err := os.Remove(ts.profiles.Dir); err != nil {
+		t.Fatal(err)
+	}
+	ts.saveProfile(t, sideProfile())
+	p.passTime(time.Second)
+	if got, want := p.options(), "None, plain JPEG\nside"; got != want {
+		t.Errorf("with the folder mended the dropdown has %q, want %q", got, want)
+	}
+	if got := note(); got != "" {
+		t.Errorf("with the folder mended the page says %q, want nothing", got)
+	}
+
 	const noFolder = "profiles can't be used: neither $XDG_CONFIG_HOME nor $HOME are defined"
 	for _, tt := range []struct {
 		name string
@@ -1141,19 +1156,21 @@ func TestProfileListFails(t *testing.T) {
 		{"a 200 without profiles", `new Response("{}")`, "the list of profiles could not be read"},
 		{"no answer", `Promise.reject(new TypeError("Failed to fetch"))`, "the list of profiles could not be read"},
 	} {
+		// A list that is read ends the failure before it.
 		p.js(`(async () => {
 			const send = window.fetch;
-			profileNote.textContent = "";
+			window.fetch = async (url, options) => url === "/api/profiles" ? new Response('{"profiles": []}') : send(url, options);
+			await readProfiles();
 			window.fetch = async (url, options) => url === "/api/profiles" ? ` + tt.fetch + ` : send(url, options);
 			await readProfiles();
 			window.fetch = send;
 		})()`)
-		if got, want := note(), "Only plain JPEGs: "+tt.want+". Load the page again to retry."; got != want {
+		if got, want := note(), "The profiles can't be read: "+tt.want; got != want {
 			t.Errorf("%s: the page says %q, want %q", tt.name, got, want)
 		}
 	}
-	if got := p.options(); got != "None, plain JPEG" {
-		t.Errorf("the dropdown has %q, want only the first option", got)
+	if got, want := p.options(), "None, plain JPEG\nside"; got != want {
+		t.Errorf("after the lists the dropdown has %q, want %q", got, want)
 	}
 	if got := p.js("uncaught"); got != "0" {
 		t.Errorf("%s promises were not caught", got)

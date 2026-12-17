@@ -12,6 +12,7 @@ const exposureNote = document.getElementById("exposure-note");
 const selects = exposure.querySelectorAll("select");
 const nudges = exposure.querySelectorAll("button");
 const frame = document.getElementById("frame");
+const regionOutline = document.getElementById("region");
 const magnify = document.getElementById("magnify");
 const levels = document.getElementById("levels");
 const cantMagnify = document.getElementById("cant-magnify");
@@ -26,6 +27,7 @@ const profileNote = document.getElementById("profile-note");
 const deleteButton = document.getElementById("delete-profile");
 const deleteQuestion = document.getElementById("delete-question");
 const keepProfile = document.getElementById("keep-profile");
+const regionText = document.getElementById("region-text");
 const newName = document.getElementById("new-name");
 const createButton = document.getElementById("create");
 const takeButton = document.getElementById("take-photo");
@@ -79,8 +81,13 @@ let busy = false;
 let focused = null;
 // The capture that the question asks about.
 let asked;
-// What the list said about each profile, by its name.
-const profiles = new Map();
+// What the last list said about each profile, by its name.
+let profiles = new Map();
+// Whether the dropdown has the names from the first list.
+let listed = false;
+// Why the last list could not be read, or "".
+let unlisted = "";
+const cantList = "The profiles can't be read: ";
 // Whether a new profile is on its way.
 let creating = false;
 
@@ -474,25 +481,56 @@ function exposureLine(profile, stops) {
   return `${background} ${off} ${off > 1 ? "stops" : "stop"} too ${stops > 0 ? "dark" : "bright"}`;
 }
 
-// readProfiles fills the dropdown, once. Photos work without it.
+// readProfiles replaces the copies of the profiles with what the list says.
+// Only the first list fills the dropdown, so an open one is never disturbed.
+// Photos work without it.
 async function readProfiles() {
-  const problem = (reason) => {
-    profileNote.textContent = `Only plain JPEGs: ${reason}. Load the page again to retry.`;
-  };
+  let read;
   try {
     const response = await fetch("/api/profiles");
     const body = await response.json();
     if (!response.ok) {
-      problem(body.error);
+      cantReadProfiles(body.error);
       return;
     }
-    for (const listed of body.profiles) {
-      profiles.set(listed.name, listed);
-      profile.append(new Option(listed.name, listed.name));
-    }
+    read = new Map(body.profiles.map((item) => [item.name, item]));
   } catch {
-    problem("the list of profiles could not be read");
+    cantReadProfiles("the list of profiles could not be read");
+    return;
   }
+  profiles = read;
+  if (!listed) {
+    listed = true;
+    for (const name of profiles.keys()) {
+      addOption(name);
+    }
+  }
+  if (profileNote.textContent.startsWith(cantList)) {
+    profileNote.textContent = "";
+  }
+  unlisted = "";
+  showRegion();
+  showDiffers();
+}
+
+// cantReadProfiles keeps the copies. The note says why only when the failure
+// starts, so a screen reader reads it once.
+function cantReadProfiles(reason) {
+  if (!unlisted) {
+    profileNote.textContent = cantList + reason;
+  }
+  unlisted = reason;
+  showRegion();
+}
+
+// addOption adds a profile to the dropdown in its place, unless it is there.
+function addOption(name) {
+  const options = Array.from(profile.options);
+  if (options.some((option) => option.value === name)) {
+    return;
+  }
+  const next = options.find((option) => option.value > name);
+  profile.add(new Option(name, name), next);
 }
 
 // createProfile makes a profile with the camera's settings, and returns what the
@@ -511,11 +549,9 @@ async function createProfile(name) {
     if (!response.ok) {
       return `Not made: ${made.error}`;
     }
-    // It is there already if its file was deleted elsewhere.
-    if (!profiles.has(made.name)) {
-      const next = Array.from(profile.options).find((option) => option.value > made.name);
-      profile.add(new Option(made.name, made.name), next);
-    }
+    // It is there already if its file was deleted elsewhere, or if a list
+    // has brought it.
+    addOption(made.name);
     profiles.set(made.name, made);
     newName.value = "";
     const aperture = made.aperture ? `aperture ${made.aperture}` : "aperture not set";
@@ -553,6 +589,48 @@ function profileChanged() {
   question.hidden = true;
   deleteQuestion.hidden = true;
   deleteButton.disabled = profile.value === "";
+  showRegion();
+}
+
+// showRegion outlines the chosen profile's sampling region on the picture, in
+// the part of the frame that the picture shows. The picture's box clips it, and
+// has no height without the picture. The line in the box says the same in words.
+function showRegion() {
+  const chosen = profiles.get(profile.value);
+  const region = chosen?.samplingRegion;
+  regionOutline.hidden = !region || unlisted !== "" || !view;
+  if (!regionOutline.hidden) {
+    const shown = shownPart();
+    const percent = (n) => `${n * 100}%`;
+    regionOutline.style.left = percent((region.x - shown.x) / shown.w);
+    regionOutline.style.top = percent((region.y - shown.y) / shown.h);
+    regionOutline.style.width = percent(region.w / shown.w);
+    regionOutline.style.height = percent(region.h / shown.h);
+  }
+  regionText.hidden = profile.value === "";
+  const text = describeRegion(chosen);
+  if (regionText.textContent !== text) {
+    regionText.textContent = text;
+  }
+}
+
+// describeRegion says what the profile's file has as its sampling region.
+function describeRegion(chosen) {
+  if (unlisted) {
+    return cantList + unlisted;
+  }
+  if (!chosen) {
+    return "This profile can't be used: its file is gone";
+  }
+  if (chosen.error) {
+    return `This profile can't be used: ${chosen.error}`;
+  }
+  if (!chosen.samplingRegion) {
+    return "No sampling region yet.";
+  }
+  const { x, y, w, h } = chosen.samplingRegion;
+  const percent = (n) => `${Number((n * 100).toFixed(1))}%`;
+  return `Sampling region: left ${percent(x)}, top ${percent(y)}, width ${percent(w)}, height ${percent(h)} of the frame.`;
 }
 
 function clamp(value, low, high) {
@@ -619,6 +697,7 @@ function showView(said) {
   live.style.transform = enlarged ? "scale(2)" : "";
   // Twice as large around this point, the picture fills its box with the shown part.
   live.style.transformOrigin = `${((shown.x - part.x) / shown.w) * 100}% ${((shown.y - part.y) / shown.h) * 100}%`;
+  showRegion();
 }
 
 async function readView() {
@@ -681,9 +760,12 @@ async function update() {
     if (!watched) {
       exposure.hidden = true;
       magnify.hidden = true;
-    } else if (!busy) {
-      // During a photo each read would wait for the camera, and fail.
-      await Promise.all([readSettings(), readView()]);
+    } else if (busy) {
+      // During a photo each read of the camera would wait for it, and fail.
+      // The list of profiles asks the camera nothing.
+      await readProfiles();
+    } else {
+      await Promise.all([readSettings(), readView(), readProfiles()]);
     }
   } catch {
     camera.textContent = "coinbench is not running";
@@ -756,7 +838,10 @@ photoForm.addEventListener("input", () => {
 });
 
 profile.addEventListener("change", () => {
-  profileNote.textContent = "";
+  // The note that the profiles can't be read stays until they can.
+  if (!profileNote.textContent.startsWith(cantList)) {
+    profileNote.textContent = "";
+  }
   profileChanged();
   setProfile();
   showDiffers();
@@ -1021,5 +1106,4 @@ document.getElementById("start").addEventListener("click", () => {
   paused.hidden = true;
 });
 
-readProfiles();
 update();
