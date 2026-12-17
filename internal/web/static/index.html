@@ -57,6 +57,8 @@
         <button id="delete" type="button" aria-describedby="delete-question-text">Delete it</button>
         <button id="keep-profile" type="button" aria-describedby="delete-question-text">Keep it</button>
       </p>
+      <!-- What the chosen profile's file has as its sampling region, which the picture outlines. -->
+      <p id="region-text" hidden></p>
       <form id="new-profile">
         <label for="new-name">New profile</label>
         <input id="new-name" autocomplete="off">
@@ -93,7 +95,7 @@
   </div>
   <div id="view">
     <!-- Clips the picture when the page enlarges it. -->
-    <div id="frame"><img id="live" alt="Live view" hidden></div>
+    <div id="frame"><img id="live" alt="Live view" hidden><div id="region" aria-hidden="true" hidden></div></div>
     <p id="paused" hidden>Live view is paused. <button id="start" type="button">Start live view</button></p>
   </div>
 </body>

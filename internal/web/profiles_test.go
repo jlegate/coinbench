@@ -73,9 +73,10 @@ func TestProfilesList(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ts.profiles.Dir, "broken.json"), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ts.wantProfiles(t, `{"profiles":[{"name":"broken"},`+
-		`{"name":"macro","iso":"400","shutter":"1/30"},`+
-		`{"name":"side","iso":"400","aperture":"11","shutter":"1/30"}]}`)
+	const region = `"samplingRegion":{"x":0.03,"y":0.3,"w":0.1,"h":0.4}`
+	ts.wantProfiles(t, `{"profiles":[{"name":"broken","error":"broken.json: jsontext: unexpected EOF after offset 1"},`+
+		`{"name":"macro","iso":"400","shutter":"1/30",`+region+`},`+
+		`{"name":"side","iso":"400","aperture":"11","shutter":"1/30",`+region+`}]}`)
 }
 
 // wantReply sends a request and checks the status and the whole body.
