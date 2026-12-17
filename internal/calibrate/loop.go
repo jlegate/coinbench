@@ -223,7 +223,7 @@ func tooDark(m Measurement, shutter string, slowest, cameraSlowest bool) error {
 		color = "blue"
 	}
 	err := fmt.Errorf("%w at %s: %s is more than %v stops below clipping",
-		ErrTooDark, shutter, color, -math.Log2(minLevel))
+		ErrTooDark, shutter, color, -math.Log2(MinLevel))
 	if !slowest {
 		return err
 	}

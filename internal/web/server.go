@@ -33,11 +33,15 @@ type Server struct {
 	profiles    profile.Store
 	profilesErr error // why profiles can't be used, or nil
 
-	// The long job that runs, a capture or a JPEG, one at a time. jobDone is
-	// closed when it ends.
+	// The long job that runs, a capture (also for a measurement) or a JPEG, one
+	// at a time. jobDone is closed when it ends.
 	jobMu   sync.Mutex
 	job     string
 	jobDone chan struct{}
+
+	// The newest measurement of a sampling region that passed, or nil.
+	keptMu sync.Mutex
+	kept   *keptMeasurement
 }
 
 // New returns a server that saves photos in out. If there is no folder for
@@ -116,6 +120,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/profiles", s.listProfiles)
 	mux.HandleFunc("POST /api/profiles", s.createProfile)
 	mux.HandleFunc("DELETE /api/profiles/{name}", s.deleteProfile)
+	mux.HandleFunc("POST /api/profiles/{name}/measurements", s.measure)
+	mux.HandleFunc("PUT /api/profiles/{name}/region", s.saveRegion)
 	mux.HandleFunc("GET /api/photos", s.listPhotos)
 	mux.HandleFunc("POST /api/jpegs", s.createJPEG)
 	mux.HandleFunc("GET /live.mjpg", s.live)

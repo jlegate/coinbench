@@ -166,24 +166,35 @@ func (s *Server) deleteProfile(w http.ResponseWriter, r *http.Request) {
 
 // loadProfile returns a profile that photos can be corrected with. On an error
 // it also returns the status code for it.
-func (s *Server) loadProfile(name string) (*profile.Profile, int, error) {
+func (s *Server) loadProfile(name string) (profile.Profile, int, error) {
+	p, code, err := s.loadSaved(name, http.StatusBadRequest)
+	if err != nil {
+		return profile.Profile{}, code, err
+	}
+	if err := calibrate.Ready(p); err != nil {
+		return profile.Profile{}, http.StatusBadRequest, err
+	}
+	return p, 0, nil
+}
+
+// loadSaved returns the saved profile name, which may be unfinished. On an
+// error it also returns the status code for it, which is missing if there is
+// no such profile.
+func (s *Server) loadSaved(name string, missing int) (profile.Profile, int, error) {
 	if s.profilesErr != nil {
-		return nil, http.StatusInternalServerError, s.profilesErr
+		return profile.Profile{}, http.StatusInternalServerError, s.profilesErr
 	}
 	p, err := s.profiles.Load(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, http.StatusBadRequest, fmt.Errorf("unknown profile %q", name)
+		return profile.Profile{}, missing, fmt.Errorf("unknown profile %q", name)
 	}
 	// The file is there but can't be read. Every other error is about the name
 	// or what the file says.
 	if _, ok := errors.AsType[*fs.PathError](err); ok {
-		return nil, http.StatusInternalServerError, err
+		return profile.Profile{}, http.StatusInternalServerError, err
 	}
 	if err != nil {
-		return nil, http.StatusBadRequest, err
+		return profile.Profile{}, http.StatusBadRequest, err
 	}
-	if err := calibrate.Ready(p); err != nil {
-		return nil, http.StatusBadRequest, err
-	}
-	return &p, 0, nil
+	return p, 0, nil
 }

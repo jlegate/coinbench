@@ -26,6 +26,10 @@ type Photo struct {
 	Rotated       bool       // tag the file as rotated 90 degrees
 	Swapped       bool       // the camera's green is sRGB's blue, and its blue is green
 
+	// Light multiplies the background's levels at x, y, in fractions of the
+	// frame from 0 to 1. nil is 1 everywhere.
+	Light func(x, y float64) float64
+
 	// The camera's white balance as multipliers of red, green and blue, all above
 	// 0. Empty means 1, 1, 1.
 	WhiteBalance [3]float64
@@ -41,6 +45,11 @@ func (p Photo) Raw(x, y int) uint16 {
 	dx, dy := 2*x+1-p.Width, 2*y+1-p.Height
 	if dx*dx+dy*dy <= p.Height*p.Height/4 {
 		levels = p.Coin
+	} else if p.Light != nil {
+		light := p.Light((float64(x)+0.5)/float64(p.Width), (float64(y)+0.5)/float64(p.Height))
+		for i := range levels {
+			levels[i] = min(levels[i]*light, 1)
+		}
 	}
 	level := levels[x%2+y%2]
 	return Black + uint16(math.Round(level*(White-Black)))
