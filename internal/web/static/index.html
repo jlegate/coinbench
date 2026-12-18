@@ -59,6 +59,36 @@
       </p>
       <!-- What the chosen profile's file has as its sampling region, which the picture outlines. -->
       <p id="region-text" hidden></p>
+      <button id="set-region" type="button" disabled>Set sampling region</button>
+      <!-- While it shows, a drag on the picture draws the region, and a click doesn't magnify. -->
+      <fieldset id="region-group" aria-describedby="region-hint" hidden>
+        <legend>Sampling region</legend>
+        <p id="region-hint">Drag on the picture over bare background, or type the numbers in percent of the frame.
+          Measure takes a photo that is not kept. Nothing changes in the profile until you press Save.</p>
+        <div id="region-fields">
+          <label for="region-x">Left</label>
+          <input id="region-x" type="number" min="0" max="100" step="0.1" autocomplete="off">
+          <label for="region-y">Top</label>
+          <input id="region-y" type="number" min="0" max="100" step="0.1" autocomplete="off">
+          <label for="region-w">Width</label>
+          <input id="region-w" type="number" min="0" max="100" step="0.1" autocomplete="off">
+          <label for="region-h">Height</label>
+          <input id="region-h" type="number" min="0" max="100" step="0.1" autocomplete="off">
+        </div>
+        <button id="measure" type="button">Measure</button>
+        <!-- Shows while a measurement of the region on the screen has passed. -->
+        <div id="region-result" hidden>
+          <p id="region-values"></p>
+          <button id="save-region" type="button" aria-describedby="region-values">Save</button>
+        </div>
+        <!-- Shows after a small drag on the picture while a measurement has passed. -->
+        <p id="region-question" hidden>
+          <span id="region-question-text">Replace the measured region?</span>
+          <button id="replace-region" type="button" aria-describedby="region-question-text">Replace</button>
+          <button id="keep-region" type="button" aria-describedby="region-question-text">Keep</button>
+        </p>
+        <button id="cancel-region" type="button">Cancel</button>
+      </fieldset>
       <form id="new-profile">
         <label for="new-name">New profile</label>
         <input id="new-name" autocomplete="off">
@@ -125,7 +155,7 @@
   </div>
   <div id="view">
     <!-- Clips the picture when the page enlarges it. -->
-    <div id="frame"><img id="live" alt="Live view" hidden><div id="region" aria-hidden="true" hidden></div></div>
+    <div id="frame"><img id="live" alt="Live view" draggable="false" hidden><div id="region" aria-hidden="true" hidden></div></div>
     <p id="paused" hidden>Live view is paused. <button id="start" type="button">Start live view</button></p>
   </div>
 </body>
