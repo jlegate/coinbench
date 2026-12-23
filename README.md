@@ -111,9 +111,10 @@ record, and says when the old JPEG has no record and so can't be made again. coi
 changes the RAW file or the saved profile, and writes a new photo record with what it used.
 
 To make a profile, type its name under `New profile` and press `Create`. It starts with the
-camera's ISO, shutter and aperture. It can't take photos until it has a target and a sampling
-region, and the page can't set those yet. Until it can, you write them by hand in
-`~/.config/coinbench/profiles/<name>.json`, see
+camera's ISO, shutter and aperture. It can't take photos until it has a sampling region and a
+target. For the region, press `Set sampling region`, drag a rectangle on the picture over bare
+background or type its numbers, then `Measure` and `Save`. The page can't set the target yet.
+Until it can, you write it by hand in `~/.config/coinbench/profiles/<name>.json`, see
 [the design](docs/design.md#what-a-profile-stores). The page shows such an edit within about a
 second. While a profile is chosen, the picture outlines its sampling region, and a line in the
 box gives it in numbers.
