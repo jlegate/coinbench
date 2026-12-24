@@ -34,7 +34,10 @@ type keptMeasurement struct {
 	// page's id to another measurement.
 	id     string
 	loaded profile.Profile // as it was loaded for the measurement
-	saved  profile.Profile // with the new region, and what was carried over
+	saved  profile.Profile // with the new region and the reference
+	// The photo's settings that differ from the profile's, if they can be
+	// stored in it. nil otherwise.
+	settings []difference
 }
 
 // colors is the average of a region, 0 is black and 1 is clipped.
@@ -64,14 +67,19 @@ type measureResponse struct {
 	CarryOver *carryOver   `json:"carryOver,omitempty"`
 	AF        bool         `json:"af,omitempty"`
 	Differs   []difference `json:"differs,omitempty"`
+	// What the page's fields start with, and which of them are the photo's.
+	Target    float64  `json:"target,omitempty"`
+	JPEGLevel float64  `json:"jpegLevel,omitempty"`
+	FromPhoto []string `json:"fromPhoto,omitempty"`
+	// CanSaveSettings is whether the save can also store the photo's settings
+	// that differ.
+	CanSaveSettings bool `json:"canSaveSettings,omitempty"`
 }
 
 type regionResponse struct {
 	Region    profile.Region `json:"region"`
 	Target    float64        `json:"target"`
 	JPEGLevel float64        `json:"jpegLevel"`
-	// NotReady is why photos can't be taken with the profile yet.
-	NotReady string `json:"notReady,omitempty"`
 }
 
 // measure takes a photo that is not kept, and measures a region of it as a new
@@ -130,7 +138,7 @@ func (s *Server) measurePhoto(ctx context.Context, p profile.Profile, region pro
 		return measureResponse{}, busy(running)
 	}
 	defer s.end()
-	photo, differs, failure := s.shoot(ctx, &p)
+	photo, differs, storable, failure := s.shoot(ctx, &p)
 	if failure != nil {
 		return measureResponse{}, failure
 	}
@@ -162,10 +170,16 @@ func (s *Server) measurePhoto(ctx context.Context, p profile.Profile, region pro
 		saved:  p,
 	}
 	kept.saved.SamplingRegion = region
-	if answer.CarryOver != nil {
-		kept.saved.Target = answer.CarryOver.Target
-		kept.saved.JPEGLevel = answer.CarryOver.JPEGLevel
+	// inspect() has passed, so no color is 0.
+	kept.saved.Reference = profile.RB{
+		R: round4(answer.Red / answer.Green),
+		B: round4(answer.Blue / answer.Green),
 	}
+	if storable && len(differs) > 0 {
+		kept.settings = differs
+		answer.CanSaveSettings = true
+	}
+	answer.Target, answer.JPEGLevel, answer.FromPhoto = startNumbers(p, answer.CarryOver, answer.Green)
 	answer.Measurement = kept.id
 	s.keptMu.Lock()
 	s.kept = &kept
@@ -279,15 +293,39 @@ func carry(image *raw.Image, p profile.Profile, region profile.Region, green flo
 	return &c, nil
 }
 
-// saveRegion saves the kept measurement as the profile's sampling region, if
-// the request names it and the profile's file is as it was measured.
+// startNumbers returns what the target and the JPEG level start with: p's own,
+// or the carried ones. One that is still 0 is the photo's, and is named in
+// fromPhoto. The JPEG level is then as bright as in a plain JPEG.
+func startNumbers(p profile.Profile, c *carryOver, green float64) (target, jpegLevel float64, fromPhoto []string) {
+	target, jpegLevel = p.Target, p.JPEGLevel
+	if c != nil {
+		target, jpegLevel = c.Target, c.JPEGLevel
+	}
+	if target == 0 {
+		target = round4(green)
+		fromPhoto = append(fromPhoto, "target")
+	}
+	if jpegLevel == 0 {
+		jpegLevel = min(round4(green*plainGain), 1)
+		fromPhoto = append(fromPhoto, "jpegLevel")
+	}
+	return target, jpegLevel, fromPhoto
+}
+
+// saveRegion saves the kept measurement as the profile's sampling region, with
+// the target and the JPEG level of the request, if the request names it and the
+// profile's file is as it was measured. With saveSettings it also stores the
+// photo's settings. The profile has to be one that can take photos.
 func (s *Server) saveRegion(w http.ResponseWriter, r *http.Request) {
 	if s.profilesErr != nil {
 		writeError(w, http.StatusInternalServerError, s.profilesErr)
 		return
 	}
 	var req struct {
-		Measurement string `json:"measurement"`
+		Measurement  string   `json:"measurement"`
+		Target       *float64 `json:"target"`
+		JPEGLevel    *float64 `json:"jpegLevel"`
+		SaveSettings bool     `json:"saveSettings"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("bad request: %w", err))
@@ -295,6 +333,10 @@ func (s *Server) saveRegion(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Measurement == "" {
 		writeError(w, http.StatusBadRequest, errors.New("the request names no measurement"))
+		return
+	}
+	if req.Target == nil || req.JPEGLevel == nil {
+		writeError(w, http.StatusBadRequest, errors.New("the save needs a target and a JPEG brightness"))
 		return
 	}
 	name := r.PathValue("name")
@@ -320,20 +362,32 @@ func (s *Server) saveRegion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p = kept.saved
+	p.Target = *req.Target
+	p.JPEGLevel = *req.JPEGLevel
+	if req.SaveSettings {
+		if kept.settings == nil {
+			writeError(w, http.StatusBadRequest, errors.New("the photo has no settings that can be saved in the profile"))
+			return
+		}
+		for _, d := range kept.settings {
+			setExposure(&p, d.Setting, d.Camera)
+		}
+	}
+	// What a photo asks of the profile.
+	if err := calibrate.Ready(p); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	if err := s.profiles.Save(p, true); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.kept = nil
-	answer := regionResponse{
+	writeJSON(w, http.StatusOK, regionResponse{
 		Region:    p.SamplingRegion,
 		Target:    p.Target,
 		JPEGLevel: p.JPEGLevel,
-	}
-	if err := calibrate.Ready(p); err != nil {
-		answer.NotReady = err.Error()
-	}
-	writeJSON(w, http.StatusOK, answer)
+	})
 }
 
 func roundRegion(r profile.Region) profile.Region {

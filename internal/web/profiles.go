@@ -20,20 +20,22 @@ type profilesResponse struct {
 	Profiles []listedProfile `json:"profiles"`
 }
 
-// listedProfile is a profile's name, its camera settings and its sampling
-// region. One that the profile doesn't have is left out. A broken profile has
-// its name and the reason.
+// listedProfile is a profile's name, its camera settings, its sampling region,
+// its target and its JPEG level. One that the profile doesn't have is left out.
+// A broken profile has its name and the reason.
 type listedProfile struct {
 	Name           string         `json:"name"`
 	ISO            string         `json:"iso,omitempty"`
 	Aperture       string         `json:"aperture,omitempty"`
 	Shutter        string         `json:"shutter,omitempty"`
 	SamplingRegion profile.Region `json:"samplingRegion,omitzero"`
+	Target         float64        `json:"target,omitempty"`
+	JPEGLevel      float64        `json:"jpegLevel,omitempty"`
 	Error          string         `json:"error,omitempty"`
 }
 
-// listProfiles answers with the saved profiles, their camera settings and
-// their sampling regions.
+// listProfiles answers with the saved profiles, their camera settings, their
+// sampling regions and their targets.
 func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 	if s.profilesErr != nil {
 		writeError(w, http.StatusInternalServerError, s.profilesErr)
@@ -65,6 +67,8 @@ func newListedProfile(name string, p profile.Profile) listedProfile {
 		Aperture:       p.Aperture,
 		Shutter:        p.Shutter,
 		SamplingRegion: p.SamplingRegion,
+		Target:         p.Target,
+		JPEGLevel:      p.JPEGLevel,
 	}
 }
 
@@ -128,16 +132,21 @@ func readExposure(cam camera.Camera, p *profile.Profile) error {
 		if !slices.Contains(choices, value) {
 			return fmt.Errorf("the %s is %q, %w", name, value, errUnusable)
 		}
-		switch name {
-		case camera.ISO:
-			p.ISO = value
-		case camera.Shutter:
-			p.Shutter = value
-		case camera.Aperture:
-			p.Aperture = value
-		}
+		setExposure(p, name, value)
 	}
 	return nil
+}
+
+// setExposure puts value in p as its ISO, shutter or aperture.
+func setExposure(p *profile.Profile, name camera.Setting, value string) {
+	switch name {
+	case camera.ISO:
+		p.ISO = value
+	case camera.Shutter:
+		p.Shutter = value
+	case camera.Aperture:
+		p.Aperture = value
+	}
 }
 
 // deleteProfile doesn't open the profile, so a broken one can be deleted too.

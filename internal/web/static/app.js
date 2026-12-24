@@ -28,6 +28,7 @@ const deleteButton = document.getElementById("delete-profile");
 const deleteQuestion = document.getElementById("delete-question");
 const keepProfile = document.getElementById("keep-profile");
 const regionText = document.getElementById("region-text");
+const targetText = document.getElementById("target-text");
 const regionButton = document.getElementById("set-region");
 const regionGroup = document.getElementById("region-group");
 const zoomNote = document.getElementById("zoom-note");
@@ -41,6 +42,13 @@ const regionFields = {
 const measureButton = document.getElementById("measure");
 const regionResult = document.getElementById("region-result");
 const regionValues = document.getElementById("region-values");
+const targetField = document.getElementById("region-target");
+const greenNote = document.getElementById("green-note");
+const jpegLevelField = document.getElementById("region-jpeg-level");
+const targetWarning = document.getElementById("target-warning");
+const keepTarget = document.getElementById("keep-target");
+const saveSettingsLabel = document.getElementById("save-settings-label");
+const saveSettings = document.getElementById("save-settings");
 const saveButton = document.getElementById("save-region");
 const regionQuestion = document.getElementById("region-question");
 const keepRegionButton = document.getElementById("keep-region");
@@ -562,7 +570,12 @@ const afWarning = "Warning: the lens is on AF, so the camera may have refocused.
 
 // takenWith says that a photo had another setting than the profile.
 function takenWith(profile, { setting, camera: had, profile: wanted }) {
-  return `Taken with ${setting === "iso" ? "ISO" : setting} ${had}, but ${profile} uses ${wanted}.`;
+  return `Taken with ${settingWord(setting)} ${had}, but ${profile} uses ${wanted}.`;
+}
+
+// settingWord returns a setting's name as a sentence has it.
+function settingWord(setting) {
+  return setting === "iso" ? "ISO" : setting;
 }
 
 // stops is over 0 when the photo is too dark.
@@ -872,6 +885,30 @@ function showRegion() {
   if (regionText.textContent !== text) {
     regionText.textContent = text;
   }
+  const numbers = describeTarget(chosen);
+  targetText.hidden = numbers === "";
+  if (targetText.textContent !== numbers) {
+    targetText.textContent = numbers;
+  }
+}
+
+// describeTarget says what the profile's file has as its target and JPEG
+// brightness. It is empty while describeRegion() says that it can't be used.
+function describeTarget(chosen) {
+  if (unlisted || !chosen || chosen.error) {
+    return "";
+  }
+  const { target, jpegLevel } = chosen;
+  if (target && jpegLevel) {
+    return `Target ${target}, JPEG brightness ${jpegLevel}.`;
+  }
+  if (target) {
+    return `Target ${target}, no JPEG brightness yet. Measure a sampling region to set it.`;
+  }
+  if (jpegLevel) {
+    return `No target yet, JPEG brightness ${jpegLevel}. Measure a sampling region to set one.`;
+  }
+  return "No target yet. Measure a sampling region to set one.";
 }
 
 // describeRegion says what the profile's file has as its sampling region.
@@ -953,6 +990,37 @@ function dropMeasurement() {
   measured = null;
   regionResult.hidden = true;
   regionQuestion.hidden = true;
+  targetWarning.textContent = "";
+}
+
+const highTarget = "Warning: the target is less than one stop below clipping. Bright parts of a coin can clip. " +
+  "A faster shutter and a new measurement leave more room.";
+
+// showTargetWarning warns while the target field holds a number above 0.5. The
+// text never changes, so a screen reader reads it once.
+function showTargetWarning() {
+  const text = targetField.valueAsNumber > 0.5 ? highTarget : "";
+  if (targetWarning.textContent !== text) {
+    targetWarning.textContent = text;
+  }
+}
+
+// round4 rounds to four decimals, as coinbench's own numbers are.
+function round4(n) {
+  return Math.round(n * 1e4) / 1e4;
+}
+
+const keptTarget = "The target in the field isn't this photo's green. Press Use this photo's green if it should match these settings.";
+
+// showKeepTarget says while the box is ticked that the photo's settings would
+// be saved beside a target that isn't the photo's green. A hidden box is never
+// ticked. The text never changes, so a screen reader reads it once.
+function showKeepTarget() {
+  const kept = saveSettings.checked && targetField.value !== "" && targetField.valueAsNumber !== round4(measured.green);
+  const text = kept ? keptTarget : "";
+  if (keepTarget.textContent !== text) {
+    keepTarget.textContent = text;
+  }
 }
 
 // draftChanged outlines the new draft. A measurement of the old one can't be saved.
@@ -1054,12 +1122,24 @@ async function measureRegion() {
   if (!selecting) {
     return;
   }
-  showProfileNote(note);
-  if (body?.measurement) {
-    measured = { name, ...body };
-    showNote(regionValues, ...measuredLines(name, body));
-    regionResult.hidden = false;
+  if (!body?.measurement) {
+    showProfileNote(note);
+    return;
   }
+  measured = { name, ...body };
+  showNote(regionValues, ...measuredLines(body));
+  const { green, target, jpegLevel, fromPhoto = [], differs = [], canSaveSettings = false } = body;
+  targetField.value = target;
+  jpegLevelField.value = jpegLevel;
+  greenNote.textContent = [`This photo's green is ${round4(green)}.`, ...differs.map((differ) => takenWith(name, differ))].join(" ");
+  saveSettingsLabel.hidden = !canSaveSettings;
+  // Ticked at first for a profile that has no target yet.
+  saveSettings.checked = canSaveSettings && fromPhoto.includes("target");
+  showTargetWarning();
+  showKeepTarget();
+  regionResult.hidden = false;
+  // The warning line appears with the result, so a screen reader may skip it.
+  showProfileNote(targetWarning.textContent ? `${note} ${highTarget}` : note);
 }
 
 // sendMeasurement sends the changes that wait first, as a photo does. It returns
@@ -1085,21 +1165,34 @@ async function sendMeasurement(name, region) {
   }
 }
 
-// measuredLines says what a measurement that passed found, and what a save changes.
-function measuredLines(name, { red, green, blue, uneven, carryOver, af, differs = [] }) {
+// fromThisPhoto says which numbers a measurement took from its photo, by the
+// answer's fromPhoto.
+const fromThisPhoto = {
+  "target": "The target is from this photo.",
+  "jpegLevel": "The JPEG brightness is from this photo.",
+  "target,jpegLevel": "The target and the JPEG brightness are from this photo.",
+};
+
+// measuredLines says what a measurement that passed found, where the numbers in
+// the fields come from, and what a save writes. The settings that differ are in
+// the green's note.
+function measuredLines({ red, green, blue, uneven, carryOver, fromPhoto = [], af }) {
   const level = (n) => n.toFixed(3);
   const lines = [`Measured: red ${level(red)}, green ${level(green)}, blue ${level(blue)}, even within ${uneven.toFixed(2)} stop.`];
   if (carryOver) {
     const off = Math.abs(carryOver.stops).toFixed(2);
     lines.push(`The new place is ${off} ${off > 1 ? "stops" : "stop"} ${carryOver.stops < 0 ? "darker" : "brighter"} than the old one. ` +
-      `Save changes ${carried(carryOver)}, so photos stay as bright as before.`);
-  } else {
-    lines.push("Save changes only the sampling region.");
+      `Carried over: ${carried(carryOver)}, so photos stay as bright as before.`);
   }
-  lines.push(...differs.map((differ) => takenWith(name, differ)));
+  if (fromPhoto.length > 0) {
+    lines.push(fromThisPhoto[fromPhoto.join()]);
+  } else if (!carryOver) {
+    lines.push("The target and the JPEG brightness are the profile's.");
+  }
   if (af) {
     lines.push(afWarning);
   }
+  lines.push("Save writes the sampling region, the two numbers and the background's color.");
   return lines;
 }
 
@@ -1115,14 +1208,20 @@ function carried({ oldTarget, target, oldJPEGLevel, jpegLevel }) {
   return nameList.format(changes);
 }
 
-// saveRegion saves the measurement as its profile's sampling region, and
-// returns what the note says about it.
-async function saveRegion({ name, measurement, carryOver }) {
+// saveRegion saves the measurement as its profile's sampling region, with the
+// numbers in the fields, and returns what the note says about it.
+async function saveRegion({ name, measurement, differs = [] }) {
+  const withSettings = saveSettings.checked;
   let body;
   try {
     const response = await fetch(`/api/profiles/${encodeURIComponent(name)}/region`, {
       method: "PUT",
-      body: JSON.stringify({ measurement }),
+      body: JSON.stringify({
+        measurement,
+        target: targetField.valueAsNumber,
+        jpegLevel: jpegLevelField.valueAsNumber,
+        saveSettings: withSettings,
+      }),
     });
     body = await response.json();
     if (!response.ok) {
@@ -1145,18 +1244,28 @@ async function saveRegion({ name, measurement, carryOver }) {
   const copy = profiles.get(name);
   if (copy) {
     copy.samplingRegion = body.region;
+    copy.target = body.target;
+    copy.jpegLevel = body.jpegLevel;
+    // The keys of a difference's settings are the copy's.
+    for (const { setting, camera: had } of withSettings ? differs : []) {
+      copy[setting] = had;
+    }
   }
   if (measured?.measurement === measurement) {
     setSelecting(false);
     regionButton.focus();
   }
   showRegion();
-  const lines = [`Saved the sampling region of ${name}.`];
-  if (carryOver) {
-    lines.push(`Changed ${carried(carryOver)}.`);
+  showDiffers();
+  const lines = [`Saved the sampling region of ${name}, with target ${body.target} and JPEG brightness ${body.jpegLevel}.`];
+  if (withSettings) {
+    lines.push(`${name} now uses ${nameList.format(differs.map(({ setting, camera: had }) => `${settingWord(setting)} ${had}`))}.`);
+  } else {
+    // The profile keeps its settings.
+    lines.push(...differs.map((differ) => takenWith(name, differ)));
   }
-  if (body.notReady) {
-    lines.push(`${name} can't take photos yet: ${body.notReady}.`);
+  if (body.target > 0.5) {
+    lines.push(highTarget);
   }
   return lines.join(" ");
 }
@@ -1445,7 +1554,30 @@ setButton.addEventListener("click", setProfile);
 
 regionButton.addEventListener("click", startSelecting);
 
-regionGroup.addEventListener("input", draftChanged);
+// Only the rectangle's fields: typing a number to save keeps the measurement.
+document.getElementById("region-fields").addEventListener("input", draftChanged);
+
+targetField.addEventListener("input", () => {
+  showTargetWarning();
+  showKeepTarget();
+});
+
+saveSettings.addEventListener("change", showKeepTarget);
+
+document.getElementById("use-green").addEventListener("click", () => {
+  targetField.value = round4(measured.green);
+  showTargetWarning();
+  showKeepTarget();
+  // So that a screen reader reads the field and its new number.
+  targetField.focus();
+});
+
+// Arrow Up and Down would step a number by 1, to the edge of its range.
+regionResult.addEventListener("keydown", (event) => {
+  if (event.target.matches("input[type=number]") && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+    event.preventDefault();
+  }
+});
 
 // A wheel turn over the focused field would change the draft, as if typed.
 regionGroup.addEventListener("wheel", (event) => {
@@ -1459,6 +1591,13 @@ measureButton.addEventListener("click", measureRegion);
 saveButton.addEventListener("click", async () => {
   if (savingRegion) {
     return;
+  }
+  // The browser's own check of each field, which says why at the field.
+  for (const field of [targetField, jpegLevelField]) {
+    if (!field.reportValidity()) {
+      showProfileNote(`Not saved: ${field.labels[0].textContent}: ${field.validationMessage}`);
+      return;
+    }
   }
   savingRegion = true;
   showProfileNote("");
