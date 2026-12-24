@@ -451,12 +451,16 @@ const (
 	measuredNote = "Measured. Nothing is saved yet. Check the numbers, then press Save."
 	changedNote  = "The rectangle has changed. Measure again."
 	emptyNote    = "Not measured: drag a rectangle on the picture, or fill in all four numbers."
+	// The last line of a measurement's result.
+	saveWrites = "Save writes the sampling region, the two numbers and the background's color."
+	ownNumbers = "The target and the JPEG brightness are the profile's."
 	// What Measure and Save say when sideProfile() moves from background to
 	// rightOfBackground under stepRight(0.5).
 	halfMeasured = "Measured: red 0.150, green 0.200, blue 0.175, even within 0.00 stop.\n" +
-		"The new place is 1.00 stop darker than the old one. Save changes the target from 0.4 to 0.2 " +
-		"and the JPEG brightness from 0.8 to 0.4, so photos stay as bright as before."
-	halfSaved = "Saved the sampling region of side. Changed the target from 0.4 to 0.2 and the JPEG brightness from 0.8 to 0.4."
+		"The new place is 1.00 stop darker than the old one. Carried over: the target from 0.4 to 0.2 " +
+		"and the JPEG brightness from 0.8 to 0.4, so photos stay as bright as before.\n" + saveWrites
+	halfResult = halfMeasured + "\nTarget 0.2, JPEG 0.4\n[Save]"
+	halfSaved  = "Saved the sampling region of side, with target 0.2 and JPEG brightness 0.4."
 )
 
 // selectPage opens the page on a camera whose photos are regionPhoto(light),
@@ -536,16 +540,24 @@ func (p *page) typeField(id, text string) {
 	p.call("Input.insertText", map[string]any{"text": text}, nil)
 }
 
-// result returns the lines of the measurement's result, or "hidden" without
-// it. "[Save]" follows while Save shows.
+// result returns the lines of the measurement's result and what the two
+// fields hold, or "hidden" without it. "[x] settings" or "[ ] settings" follows
+// while the checkbox shows, and "[Save]" while Save does.
 func (p *page) result() string {
 	p.t.Helper()
 	return unquote(p.t, p.js(`(() => {
 		if (!regionResult.checkVisibility()) {
 			return "hidden";
 		}
-		const lines = Array.from(regionValues.children, (line) => line.textContent).join("\n");
-		return saveButton.checkVisibility() ? lines + "\n[Save]" : lines;
+		const lines = Array.from(regionValues.children, (line) => line.textContent);
+		lines.push("Target " + targetField.value + ", JPEG " + jpegLevelField.value);
+		if (saveSettingsLabel.checkVisibility()) {
+			lines.push(saveSettings.checked ? "[x] settings" : "[ ] settings");
+		}
+		if (saveButton.checkVisibility()) {
+			lines.push("[Save]");
+		}
+		return lines.join("\n");
 	})()`))
 }
 
@@ -1086,15 +1098,25 @@ func TestMeasureAndSaveWithTheKeyboard(t *testing.T) {
 	p.js("letGo()")
 	p.waitProfileNote("after the measurement", measuredNote)
 	p.wantFocus("after the measurement", "measure")
-	p.wantResult("after the measurement", halfMeasured+"\n[Save]")
+	p.wantResult("after the measurement", halfResult)
+	// The values, the green's note, the warning and the line about the target,
+	// which are empty.
 	described := p.js(`saveButton.ariaDescribedByElements.map((e) => e.innerText).join()`)
-	if want := fmt.Sprintf("%q", halfMeasured); described != want {
+	if want := fmt.Sprintf("%q", halfMeasured+",This photo's green is 0.2.,,"); described != want {
 		t.Errorf("Save is described by %s, want %s", described, want)
 	}
 	wantFile(t, ts.profileFile("side"), before)
 
-	p.press("Tab", 9)
-	p.wantFocus("after a Tab from Measure", "save-region")
+	// Enter in a field saves nothing.
+	for _, id := range []string{"region-target", "use-green", "region-jpeg-level", "save-region"} {
+		p.press("Tab", 9)
+		p.wantFocus("after a Tab from Measure", id)
+		if id != "save-region" && id != "use-green" {
+			p.pressEnter()
+		}
+	}
+	p.wantProfileNote("after Enter in the fields", measuredNote)
+	wantFile(t, ts.profileFile("side"), before)
 	p.pressEnter()
 	p.waitProfileNote("after Save", halfSaved)
 	p.wantFocus("after Save", "set-region")
@@ -1110,6 +1132,7 @@ func TestMeasureAndSaveWithTheKeyboard(t *testing.T) {
 	want.SamplingRegion = moved
 	want.Target = 0.2
 	want.JPEGLevel = 0.4
+	want.Reference = referenceOf(t, regionPhoto(stepRight(0.5)), moved)
 	if saved != want {
 		t.Errorf("the file has %+v, want %+v", saved, want)
 	}
@@ -1117,7 +1140,8 @@ func TestMeasureAndSaveWithTheKeyboard(t *testing.T) {
 	p.wantNothingUncaught()
 }
 
-// A profile made on the page has no target, so only the region changes.
+// A profile made on the page has no target. One Measure and one Save give it
+// one, and it can take photos.
 func TestSaveAProfileWithoutATarget(t *testing.T) {
 	t.Parallel()
 	bare := sideProfile()
@@ -1130,6 +1154,7 @@ func TestSaveAProfileWithoutATarget(t *testing.T) {
 	p.click("set-region")
 	p.click("cancel-region")
 	p.chooseProfile("bare")
+	p.wantTargetText("at the start", "No target yet. Measure a sampling region to set one.")
 	p.click("set-region")
 	p.wantFields("at the start", "   ")
 	p.wantNoOutline("at the start")
@@ -1140,18 +1165,25 @@ func TestSaveAProfileWithoutATarget(t *testing.T) {
 	p.wantDraft("after typing", clean)
 	p.click("measure")
 	p.waitProfileNote("after Measure", measuredNote)
+	green := greenOf(t, regionPhoto(nil), clean).G
+	target, jpegLevel := round4(green), round4(green*plainGain)
 	p.wantResult("after Measure", "Measured: red 0.300, green 0.400, blue 0.350, even within 0.00 stop.\n"+
-		"Save changes only the sampling region.\n[Save]")
+		"The target and the JPEG brightness are from this photo.\n"+saveWrites+
+		fmt.Sprintf("\nTarget %v, JPEG %v\n[Save]", target, jpegLevel))
 	p.click("save-region")
-	p.waitProfileNote("after Save", "Saved the sampling region of bare. bare can't take photos yet: the profile has no target yet.")
+	p.waitProfileNote("after Save", fmt.Sprintf("Saved the sampling region of bare, with target %v and JPEG brightness %v.", target, jpegLevel))
 	p.wantSaved("after Save", clean)
+	p.wantTargetText("after Save", fmt.Sprintf("Target %v, JPEG brightness %v.", target, jpegLevel))
 	saved, err := ts.profiles.Load("bare")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.SamplingRegion != clean || saved.Target != 0 || saved.JPEGLevel != 0 {
-		t.Errorf("the file has %+v, want the region %+v and no target", saved, clean)
+	if saved.SamplingRegion != clean || saved.Target != target || saved.JPEGLevel != jpegLevel || saved.Reference == (profile.RB{}) {
+		t.Errorf("the file has %+v, want the region %+v, the target %v, the JPEG level %v and a reference", saved, clean, target, jpegLevel)
 	}
+	p.typeID("1")
+	p.click("take-photo")
+	p.waitPhotoNote("after a photo", ts.savedBoth("1-obverse")+"\nWith the profile bare the background was on target")
 }
 
 func TestMeasurementResult(t *testing.T) {
@@ -1165,7 +1197,7 @@ func TestMeasurementResult(t *testing.T) {
 		t.Helper()
 		p.click("measure")
 		p.waitProfileNote(when, measuredNote)
-		p.wantResult(when, halfMeasured+"\n[Save]")
+		p.wantResult(when, halfResult)
 	}
 
 	measure("after Measure")
@@ -1219,7 +1251,7 @@ func TestMeasurementResult(t *testing.T) {
 	p.typeID("1")
 	p.click("take-photo")
 	waitFor(t, "the photo", func() bool { return strings.HasPrefix(p.photoNote(), "Saved") })
-	p.wantResult("after a photo", halfMeasured+"\n[Save]")
+	p.wantResult("after a photo", halfResult)
 	wantFile(t, ts.profileFile("side"), before)
 	p.click("save-region")
 	p.waitProfileNote("after Save", halfSaved)
@@ -1229,32 +1261,49 @@ func TestMeasurementResult(t *testing.T) {
 	p.nudge("Shutter darker")
 	p.click("measure")
 	p.waitProfileNote("with another shutter", measuredNote)
-	const saveOnly = "Save changes only the sampling region."
-	p.wantResult("with another shutter", measuredLine(0.15, 0.2, 0.175)+"\n"+saveOnly+"\n"+
-		"Taken with shutter 1/45, but side uses 1/30.\n[Save]")
+	// The profile has a target, so the box starts unticked.
+	p.wantResult("with another shutter", measuredLine(0.15, 0.2, 0.175)+"\n"+ownNumbers+"\n"+
+		saveWrites+"\nTarget 0.2, JPEG 0.4\n[ ] settings\n[Save]")
+	p.wantGreenNote("with another shutter", "This photo's green is 0.2. Taken with shutter 1/45, but side uses 1/30.")
 	p.js(`holdNext("POST /api/profiles/side/measurements", [200, {
 		measurement: "M", region: { x: 0.15, y: 0.3, w: 0.1, h: 0.4 }, red: 0.1, green: 0.2, blue: 0.3, uneven: 0.05, af: true,
+		target: 0.2, jpegLevel: 0.4,
 	}])`)
 	p.click("measure")
 	p.js("letGo()")
 	p.waitProfileNote("on AF", measuredNote)
-	p.wantResult("on AF", "Measured: red 0.100, green 0.200, blue 0.300, even within 0.05 stop.\n"+saveOnly+"\n"+
-		"Warning: the lens is on AF, so the camera may have refocused. Set it to MF.\n[Save]")
+	p.wantResult("on AF", "Measured: red 0.100, green 0.200, blue 0.300, even within 0.05 stop.\n"+ownNumbers+"\n"+
+		"Warning: the lens is on AF, so the camera may have refocused. Set it to MF.\n"+saveWrites+"\nTarget 0.2, JPEG 0.4\n[Save]")
+	p.wantGreenNote("on AF", "This photo's green is 0.2.")
 	if got := p.js(`regionValues.querySelector(".warning").textContent`); !strings.Contains(got, "AF") {
 		t.Errorf("the line in bold is %s, want the one about AF", got)
 	}
 
-	// A profile with a JPEG level and no target: only the JPEG level changes.
+	// A profile with a JPEG level and no target: only the JPEG level is
+	// carried over, and the target is the photo's.
 	p.js(`holdNext("POST /api/profiles/side/measurements", [200, {
 		measurement: "M", region: { x: 0.15, y: 0.3, w: 0.1, h: 0.4 }, red: 0.1, green: 0.2, blue: 0.3, uneven: 0.05,
 		carryOver: { stops: 1.5, oldTarget: 0, target: 0, oldJPEGLevel: 0.2, jpegLevel: 0.5657 },
+		target: 0.2, jpegLevel: 0.5657, fromPhoto: ["target"],
 	}])`)
 	p.click("measure")
 	p.js("letGo()")
 	p.waitProfileNote("with one number carried over", measuredNote)
 	p.wantResult("with one number carried over", "Measured: red 0.100, green 0.200, blue 0.300, even within 0.05 stop.\n"+
-		"The new place is 1.50 stops brighter than the old one. Save changes the JPEG brightness from 0.2 to 0.5657, "+
-		"so photos stay as bright as before.\n[Save]")
+		"The new place is 1.50 stops brighter than the old one. Carried over: the JPEG brightness from 0.2 to 0.5657, "+
+		"so photos stay as bright as before.\nThe target is from this photo.\n"+saveWrites+"\nTarget 0.2, JPEG 0.5657\n[Save]")
+	// The other one alone.
+	p.js(`holdNext("POST /api/profiles/side/measurements", [200, {
+		measurement: "M", region: { x: 0.15, y: 0.3, w: 0.1, h: 0.4 }, red: 0.1, green: 0.2, blue: 0.3, uneven: 0.05,
+		target: 0.2, jpegLevel: 0.324, fromPhoto: ["jpegLevel"],
+		differs: [{ setting: "shutter", camera: "1/45", profile: "1/30" }], canSaveSettings: true,
+	}])`)
+	p.click("measure")
+	p.js("letGo()")
+	p.waitProfileNote("with the JPEG level from the photo", measuredNote)
+	// The profile has a target, so the box starts unticked.
+	p.wantResult("with the JPEG level from the photo", "Measured: red 0.100, green 0.200, blue 0.300, even within 0.05 stop.\n"+
+		"The JPEG brightness is from this photo.\n"+saveWrites+"\nTarget 0.2, JPEG 0.324\n[ ] settings\n[Save]")
 	p.wantNothingUncaught()
 }
 
@@ -1293,9 +1342,11 @@ func TestSaveRefused(t *testing.T) {
 	edited.Tolerance = 0.3
 	ts.saveProfile(t, edited)
 	after := readText(t, ts.profileFile("side"))
+	p.typeField("region-target", "0.3")
 	p.focusOn("save-region")
 	p.pressEnter()
 	p.waitProfileNote("after an edit", "Not saved: the profile's file has changed since the measurement. Measure again")
+	p.wantTargetText("after an edit", "Target 0.4, JPEG brightness 0.8.")
 	p.wantResult("after an edit", "hidden")
 	p.wantFocus("after an edit", "measure")
 	p.wantFields("after an edit", "15 30 10 40")
@@ -1390,7 +1441,7 @@ func TestSaveOnceAndInOrder(t *testing.T) {
 	p.startTime(time.Second)
 	waitFor(t, "the list", func() bool { return p.js(`requests.includes("GET /api/profiles")`) == "true" })
 	p.click("save-region")
-	p.waitProfileNote("after Save", "Saved the sampling region of side. Changed the target from 0.2 to 0.4 and the JPEG brightness from 0.4 to 0.8.")
+	p.waitProfileNote("after Save", "Saved the sampling region of side, with target 0.4 and JPEG brightness 0.8.")
 	p.js("letGo()")
 	waitFor(t, "the list's answer", func() bool { return p.js(`requests.includes("GET /api/profiles answered")`) == "true" })
 	p.wantSaved("after a list from before Save", background)
@@ -1461,7 +1512,7 @@ func TestControlsDuringAMeasurement(t *testing.T) {
 	if got := regionDisabled(); got != "" {
 		t.Errorf("after the measurement %q are disabled", got)
 	}
-	evenResult := measuredLine(0.3, 0.4, 0.35) + "\nSave changes only the sampling region.\n[Save]"
+	evenResult := measuredLine(0.3, 0.4, 0.35) + "\n" + ownNumbers + "\n" + saveWrites + "\nTarget 0.4, JPEG 0.8\n[Save]"
 	// It draws nothing after the answer either.
 	p.mouse("mouseMoved", 0.7, 0.7)
 	p.mouse("mouseReleased", 0.7, 0.7)
@@ -1608,4 +1659,554 @@ func TestDrawOnlyAt8xOrLess(t *testing.T) {
 	wantZoomNote("at 10x again", zoomOut)
 	p.js(`live.dispatchEvent(new Event("error"))`)
 	wantZoomNote("after the picture stopped", "")
+}
+
+// The target and the JPEG brightness on the page.
+
+const highTarget = "Warning: the target is less than one stop below clipping. Bright parts of a coin can clip. " +
+	"A faster shutter and a new measurement leave more room."
+
+// wantTargetText checks the line about the target, "hidden" while it is.
+func (p *page) wantTargetText(when, want string) {
+	p.t.Helper()
+	got := unquote(p.t, p.js(`targetText.checkVisibility() ? targetText.textContent : "hidden"`))
+	if got != want {
+		p.t.Errorf("%s the target's line says %q, want %q", when, got, want)
+	}
+}
+
+// wantGreenNote checks the text beside "Use this photo's green".
+func (p *page) wantGreenNote(when, want string) {
+	p.t.Helper()
+	if got := unquote(p.t, p.js(`greenNote.textContent`)); got != want {
+		p.t.Errorf("%s the green's note says %q, want %q", when, got, want)
+	}
+}
+
+// wantWarning checks the warning line below the fields.
+func (p *page) wantWarning(when, want string) {
+	p.t.Helper()
+	if got := unquote(p.t, p.js(`targetWarning.textContent`)); got != want {
+		p.t.Errorf("%s the warning says %q, want %q", when, got, want)
+	}
+}
+
+func TestSaveTypedNumbers(t *testing.T) {
+	t.Parallel()
+	p, ts, _ := selectPage(t, stepRight(0.5))
+	own := measuredLine(0.3, 0.4, 0.35) + "\n" + ownNumbers + "\n" + saveWrites
+	p.click("set-region")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.wantResult("after Measure", own+"\nTarget 0.4, JPEG 0.8\n[Save]")
+	p.wantGreenNote("after Measure", "This photo's green is 0.4.")
+
+	// Typing a number keeps the measurement.
+	p.typeField("region-target", "0.35")
+	p.typeField("region-jpeg-level", "0.7")
+	p.wantResult("after typing", own+"\nTarget 0.35, JPEG 0.7\n[Save]")
+	p.wantProfileNote("after typing", measuredNote)
+	// A change of the rectangle drops it with the typed numbers.
+	p.typeField("region-x", "4")
+	p.waitProfileNote("after a change of the rectangle", changedNote)
+	p.wantResult("after a change of the rectangle", "hidden")
+	p.typeField("region-x", "3")
+	p.click("measure")
+	p.waitProfileNote("after Measure again", measuredNote)
+	p.wantResult("after Measure again", own+"\nTarget 0.4, JPEG 0.8\n[Save]")
+
+	p.typeField("region-target", "0.35")
+	p.typeField("region-jpeg-level", "0.7")
+	p.click("save-region")
+	p.waitProfileNote("after Save", "Saved the sampling region of side, with target 0.35 and JPEG brightness 0.7.")
+	p.wantTargetText("after Save", "Target 0.35, JPEG brightness 0.7.")
+	saved, err := ts.profiles.Load("side")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sideProfile()
+	want.Target = 0.35
+	want.JPEGLevel = 0.7
+	want.Reference = referenceOf(t, regionPhoto(stepRight(0.5)), background)
+	if saved != want {
+		t.Errorf("the file has %+v, want %+v", saved, want)
+	}
+	p.wantNothingUncaught()
+}
+
+// The browser checks the fields, and Save sends nothing while one is wrong.
+func TestSaveChecksTheNumbers(t *testing.T) {
+	t.Parallel()
+	p, ts, _ := selectPage(t, nil)
+	p.click("set-region")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	before := readText(t, ts.profileFile("side"))
+	// Both are named and described by the hint, and the target by the warning.
+	if got := p.js(`[targetField, jpegLevelField].map((field) => field.labels[0].textContent + ": " + field.ariaDescribedByElements.map((e) => e.id).join(" ")).join()`); got != `"Target: region-numbers-hint target-warning,Background brightness in the JPEG: region-numbers-hint"` {
+		t.Errorf("the fields' names and descriptions are %s", got)
+	}
+	p.requests()
+	for _, tt := range []struct {
+		id, label, text string
+	}{
+		{"region-target", "Target", ""},
+		{"region-target", "Target", "0"},
+		{"region-target", "Target", "-1"},
+		{"region-target", "Target", "1"},
+		{"region-target", "Target", "2"},
+		{"region-jpeg-level", "Background brightness in the JPEG", ""},
+		{"region-jpeg-level", "Background brightness in the JPEG", "0"},
+		{"region-jpeg-level", "Background brightness in the JPEG", "1.5"},
+	} {
+		when := fmt.Sprintf("with %q in %s", tt.text, tt.id)
+		p.typeField("region-target", "0.4")
+		p.typeField("region-jpeg-level", "0.8")
+		p.typeField(tt.id, tt.text)
+		p.click("save-region")
+		message := unquote(t, p.js(fmt.Sprintf(`document.getElementById(%q).validationMessage`, tt.id)))
+		if message == "" {
+			t.Errorf("%s the field has no validationMessage", when)
+		}
+		p.wantProfileNote(when, "Not saved: "+tt.label+": "+message)
+		p.wantFocus(when, tt.id)
+		p.wantRequests(when)
+		if got := p.js(`saveButton.checkVisibility()`); got != "true" {
+			t.Errorf("%s Save is gone", when)
+		}
+	}
+	// With both wrong, the first is named.
+	p.typeField("region-target", "0")
+	p.typeField("region-jpeg-level", "0")
+	p.click("save-region")
+	p.wantFocus("with both wrong", "region-target")
+	if got := p.profileNote(); !strings.HasPrefix(got, "Not saved: Target: ") {
+		t.Errorf("with both wrong the note says %q, want the target's reason", got)
+	}
+	p.wantRequests("with both wrong")
+	wantFile(t, ts.profileFile("side"), before)
+
+	// The edges pass.
+	for _, numbers := range [][2]string{
+		{"0.0001", "0.8"},
+		{"0.9999", "0.8"},
+		{"0.4", "0.0001"},
+		{"0.4", "1"},
+	} {
+		if p.js(`selecting`) == "false" {
+			p.click("set-region")
+		}
+		p.click("measure")
+		// After 0.9999 it warns too.
+		waitFor(t, "the measurement", func() bool { return strings.HasPrefix(p.profileNote(), measuredNote) })
+		p.typeField("region-target", numbers[0])
+		p.typeField("region-jpeg-level", numbers[1])
+		p.click("save-region")
+		waitFor(t, "the save of "+numbers[0]+" "+numbers[1], func() bool { return strings.HasPrefix(p.profileNote(), "Saved") })
+		saved, err := ts.profiles.Load("side")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(saved.Target, " ", saved.JPEGLevel); got != numbers[0]+" "+numbers[1] {
+			t.Errorf("the file has %s, want %v", got, numbers)
+		}
+	}
+	p.wantNothingUncaught()
+}
+
+// The page never refuses a number of the profile's own.
+func TestSaveASmallTarget(t *testing.T) {
+	t.Parallel()
+	small := sideProfile()
+	small.Name = "small"
+	small.Target = 0.0005
+	p, ts, _ := selectPage(t, nil, small)
+	p.chooseProfile("small")
+	p.wantTargetText("at the start", "Target 0.0005, JPEG brightness 0.8.")
+	p.click("set-region")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	p.click("save-region")
+	p.waitProfileNote("after Save", "Saved the sampling region of small, with target 0.0005 and JPEG brightness 0.8.")
+	if saved, err := ts.profiles.Load("small"); err != nil || saved.Target != 0.0005 {
+		t.Errorf("the file has %+v, %v, want the target 0.0005", saved, err)
+	}
+}
+
+// The arrow keys and the field's own arrows would step a number by 1, to the
+// edge of its range, and Save would write that.
+func TestArrowsKeepTheNumbers(t *testing.T) {
+	t.Parallel()
+	p, _, _ := selectPage(t, nil)
+	p.click("set-region")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	for _, id := range []string{"region-target", "region-jpeg-level"} {
+		wantValue := func(when, want string) {
+			t.Helper()
+			if got := unquote(t, p.js(fmt.Sprintf(`document.getElementById(%q).value`, id))); got != want {
+				t.Errorf("%s %s holds %s, want %s", when, id, got, want)
+			}
+		}
+		p.typeField(id, "0.4")
+		p.press("ArrowDown", 40)
+		wantValue("after Arrow Down", "0.4")
+		// Below the range, so that a step up stays in it.
+		p.typeField(id, "-5")
+		p.press("ArrowUp", 38)
+		wantValue("after Arrow Up", "-5")
+		// Chrome draws its arrows at the right end of the field, the lower one
+		// below the middle.
+		p.typeField(id, "0.4")
+		b := p.box(id)
+		at := fmt.Sprintf(`"x": %v, "y": %v, "button": "left", "clickCount": 1`, b.X+b.Width-6, b.Y+b.Height*0.75)
+		for _, kind := range []string{"mouseMoved", "mousePressed", "mouseReleased"} {
+			p.input("Input.dispatchMouseEvent", fmt.Sprintf(`{"type": %q, %s}`, kind, at))
+		}
+		wantValue("after a click on the lower arrow", "0.4")
+	}
+	p.wantNothingUncaught()
+}
+
+func TestTargetWarning(t *testing.T) {
+	t.Parallel()
+	bare := sideProfile()
+	bare.Name = "bare"
+	bare.Target = 0
+	bare.JPEGLevel = 0
+	p, ts, cam := selectPage(t, nil, bare)
+	p.chooseProfile("bare")
+	p.click("set-region")
+	p.click("measure")
+	// 0.4 from the photo.
+	p.waitProfileNote("after Measure", measuredNote)
+	p.wantWarning("after Measure", "")
+	for _, tt := range []struct{ text, want string }{
+		{"0.5", ""},
+		{"0.51", highTarget},
+		{"0.4", ""},
+	} {
+		p.typeField("region-target", tt.text)
+		p.wantWarning("with "+tt.text, tt.want)
+	}
+	if got := p.js(`[targetWarning.role, getComputedStyle(targetWarning).fontWeight].join()`); got != `"status,700"` {
+		t.Errorf("the warning's role and weight are %s, want status and bold", got)
+	}
+	// Written once, so a screen reader reads it once.
+	p.js(`window.warnings = 0;
+		new MutationObserver((records) => { warnings += records.length; }).observe(targetWarning, { childList: true, characterData: true, subtree: true })`)
+	for _, text := range []string{"0.6", "0.61", "0.62"} {
+		p.typeField("region-target", text)
+	}
+	if got := p.js(`warnings`); got != "1" {
+		t.Errorf("from 0.4 to 0.62 the warning was written %s times, want 1", got)
+	}
+
+	// A bright background fills in a target above 0.5.
+	bright := regionPhoto(nil)
+	bright.Background = [3]float64{0.5, 0.6, 0.55}
+	cam.setPhoto(func() { cam.data = bright.DNG() })
+	p.click("measure")
+	p.waitProfileNote("after a bright Measure", measuredNote+" "+highTarget)
+	p.wantWarning("after a bright Measure", highTarget)
+	green := greenOf(t, bright, background).G
+	target, jpegLevel := round4(green), round4(green*plainGain)
+	if !(target > 0.5) {
+		t.Fatalf("the target %v is too low for this test", target)
+	}
+	p.click("save-region")
+	p.waitProfileNote("after Save", fmt.Sprintf("Saved the sampling region of bare, with target %v and JPEG brightness %v. %s", target, jpegLevel, highTarget))
+	// It never refuses a save.
+	if saved, err := ts.profiles.Load("bare"); err != nil || saved.Target != target {
+		t.Errorf("the file has %+v, %v, want the target %v", saved, err, target)
+	}
+	p.wantWarning("after Save", "")
+	p.wantNothingUncaught()
+}
+
+// The button puts the photo's green in the field, and its line says when the
+// photo had other settings than the profile.
+func TestUseThisPhotosGreen(t *testing.T) {
+	t.Parallel()
+	p, ts, cam := selectPage(t, nil)
+	bright := regionPhoto(nil)
+	bright.Background = [3]float64{0.5, 0.6, 0.55}
+	cam.setPhoto(func() { cam.data = bright.DNG() })
+	green := round4(greenOf(t, bright, background).G)
+	p.click("set-region")
+	p.nudge("Shutter darker")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	// The profile's own target, and the box unticked, since it has one.
+	p.wantGreenNote("after Measure", fmt.Sprintf("This photo's green is %v. Taken with shutter 1/45, but side uses 1/30.", green))
+	if got := p.result(); !strings.HasSuffix(got, "\nTarget 0.4, JPEG 0.8\n[ ] settings\n[Save]") {
+		t.Errorf("after Measure the result is %q, want the profile's numbers and the box unticked", got)
+	}
+	p.wantWarning("after Measure", "")
+	// The box and Save say which settings the photo had.
+	for _, id := range []string{"save-settings", "save-region"} {
+		described := unquote(t, p.js(fmt.Sprintf(`document.getElementById(%q).ariaDescribedByElements.map((e) => e.innerText).join()`, id)))
+		if !strings.Contains(described, "Taken with shutter 1/45, but side uses 1/30.") {
+			t.Errorf("%s is described by %q, want the shutter that differs", id, described)
+		}
+	}
+	p.click("use-green")
+	if got := unquote(t, p.js(`targetField.value`)); got != fmt.Sprint(green) {
+		t.Errorf("after the button the target is %s, want %v", got, green)
+	}
+	p.wantFocus("after the button", "region-target")
+	p.wantWarning("after the button", highTarget)
+	p.click("save-region")
+	// The profile keeps its settings.
+	p.waitProfileNote("after Save", fmt.Sprintf("Saved the sampling region of side, with target %v and JPEG brightness 0.8. "+
+		"Taken with shutter 1/45, but side uses 1/30. %s", green, highTarget))
+	saved, err := ts.profiles.Load("side")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Target != green || saved.Shutter != "1/30" {
+		t.Errorf("the file has %+v, want the target %v and the shutter 1/30", saved, green)
+	}
+	p.wantFlag("after Save", "Shutter is 1/45, but side uses 1/30. [button]")
+	p.wantNothingUncaught()
+}
+
+// A new profile whose first Measure is clipped takes the settings of the photo
+// that gives it its target.
+func TestSaveThePhotosSettings(t *testing.T) {
+	t.Parallel()
+	newer := sideProfile()
+	newer.Name = "new"
+	newer.SamplingRegion = profile.Region{}
+	newer.Target = 0
+	newer.JPEGLevel = 0
+	p, ts, cam := selectPage(t, nil, newer)
+	clipped := regionPhoto(nil)
+	clipped.Clipped = true
+	cam.setPhoto(func() { cam.data = clipped.DNG() })
+	p.chooseProfile("new")
+	p.click("set-region")
+	p.typeField("region-x", "0")
+	p.typeField("region-y", "0")
+	p.typeField("region-w", "10")
+	p.typeField("region-h", "20")
+	p.click("measure")
+	waitFor(t, "the refusal", func() bool { return strings.HasSuffix(p.profileNote(), "Use a faster shutter, or move the region") })
+
+	cam.setPhoto(func() { cam.data = regionPhoto(nil).DNG() })
+	p.choose("shutter=1/60")
+	p.click("measure")
+	p.waitProfileNote("after Measure at 1/60", measuredNote)
+	green := greenOf(t, regionPhoto(nil), profile.Region{W: 0.1, H: 0.2}).G
+	target, jpegLevel := round4(green), round4(green*plainGain)
+	// Ticked at first, since new has no target.
+	p.wantResult("after Measure at 1/60", measuredLine(0.3, 0.4, 0.35)+"\n"+
+		"The target and the JPEG brightness are from this photo.\n"+saveWrites+
+		fmt.Sprintf("\nTarget %v, JPEG %v\n[x] settings\n[Save]", target, jpegLevel))
+	p.wantGreenNote("after Measure at 1/60", fmt.Sprintf("This photo's green is %v. Taken with shutter 1/60, but new uses 1/30.", target))
+	p.click("save-region")
+	p.waitProfileNote("after Save", fmt.Sprintf("Saved the sampling region of new, with target %v and JPEG brightness %v. new now uses shutter 1/60.", target, jpegLevel))
+	saved, err := ts.profiles.Load("new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settingsOf(saved) != [3]string{"400", "1/60", "11"} || saved.Target != target {
+		t.Errorf("the file has %+v, want the shutter 1/60 and the target %v", saved, target)
+	}
+	// The page's copy has it too.
+	p.wantFlag("after Save", "")
+	p.typeID("1")
+	p.click("take-photo")
+	p.waitPhotoNote("after a photo", ts.savedBoth("1-obverse")+"\nWith the profile new the background was on target")
+	p.wantNothingUncaught()
+}
+
+// A click on the box changes what Save stores, both ways.
+func TestSaveSettingsBoxChanged(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		target  float64 // the profile's
+		from    string  // where the result says the numbers come from
+		box     string  // the box after Measure, as the result shows it
+		clicked string  // the box after a click on it
+		saved   string  // the note after Save
+		shutter string  // in the file after Save
+		flag    string  // beside Take photo after Save
+	}{
+		{
+			name:    "ticked on a profile with a target",
+			target:  0.4,
+			from:    ownNumbers,
+			box:     "[ ] settings",
+			clicked: "[x] settings",
+			saved:   "Saved the sampling region of own, with target 0.4 and JPEG brightness 0.8. own now uses shutter 1/45.",
+			shutter: "1/45",
+			flag:    "",
+		},
+		{
+			name:    "unticked on a profile without a target",
+			target:  0,
+			from:    "The target is from this photo.",
+			box:     "[x] settings",
+			clicked: "[ ] settings",
+			saved: "Saved the sampling region of own, with target 0.4 and JPEG brightness 0.8. " +
+				"Taken with shutter 1/45, but own uses 1/30.",
+			shutter: "1/30",
+			flag:    "Shutter is 1/45, but own uses 1/30. [button]",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			own := sideProfile()
+			own.Name = "own"
+			own.Target = tt.target
+			p, ts, _ := selectPage(t, nil, own)
+			p.chooseProfile("own")
+			p.click("set-region")
+			p.nudge("Shutter darker")
+			p.click("measure")
+			p.waitProfileNote("after Measure", measuredNote)
+			// The photo's green is 0.4, as is own's target.
+			p.wantResult("after Measure", measuredLine(0.3, 0.4, 0.35)+"\n"+tt.from+"\n"+saveWrites+
+				"\nTarget 0.4, JPEG 0.8\n"+tt.box+"\n[Save]")
+			// The target is the photo's green, ticked or not.
+			if got := p.js(`keepTarget.textContent`); got != `""` {
+				t.Errorf("after Measure the line about the target says %s, want nothing", got)
+			}
+			p.click("save-settings")
+			if got := p.result(); !strings.HasSuffix(got, "\n"+tt.clicked+"\n[Save]") {
+				t.Errorf("after a click on the box the result is %q, want %s", got, tt.clicked)
+			}
+			p.click("save-region")
+			p.waitProfileNote("after Save", tt.saved)
+			saved, err := ts.profiles.Load("own")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if settingsOf(saved) != [3]string{"400", tt.shutter, "11"} || saved.Target != 0.4 {
+				t.Errorf("the file has %+v, want the shutter %s and the target 0.4", saved, tt.shutter)
+			}
+			// The page's copy has the same.
+			p.wantFlag("after Save", tt.flag)
+			p.wantNothingUncaught()
+		})
+	}
+}
+
+// While the box is ticked, a line says when the target isn't the photo's green.
+func TestKeepTargetLine(t *testing.T) {
+	t.Parallel()
+	own := sideProfile()
+	own.Name = "own"
+	own.Target = 0.3
+	p, _, _ := selectPage(t, nil, own)
+	p.chooseProfile("own")
+	p.click("set-region")
+	p.nudge("Shutter darker")
+	p.click("measure")
+	p.waitProfileNote("after Measure", measuredNote)
+	wantLine := func(when, want string) {
+		t.Helper()
+		if got := unquote(t, p.js(`keepTarget.textContent`)); got != want {
+			t.Errorf("%s the line says %q, want %q", when, got, want)
+		}
+	}
+	const stays = "The target in the field isn't this photo's green. Press Use this photo's green if it should match these settings."
+	// A screen reader reads the line when it is written, and with the box.
+	if got := p.js(`[keepTarget.role, saveSettings.getAttribute("aria-describedby")].join()`); got != `"status,green-note keep-target"` {
+		t.Errorf("the line's role and the box's description are %s", got)
+	}
+
+	wantLine("with the box unticked", "")
+	p.click("save-settings")
+	wantLine("after ticking the box", stays)
+	// The photo's green is 0.4.
+	p.click("use-green")
+	wantLine("after Use this photo's green", "")
+	// Typing key by key writes the line once, so a screen reader reads it once.
+	p.js(`window.keepWrites = 0;
+		new MutationObserver((records) => { keepWrites += records.length; }).observe(keepTarget, { childList: true, characterData: true, subtree: true })`)
+	p.typeField("region-target", "")
+	for _, key := range []string{"0", ".", "3", "5"} {
+		p.call("Input.insertText", map[string]any{"text": key}, nil)
+	}
+	wantLine("after typing 0.35", stays)
+	if got := p.js(`keepWrites`); got != "1" {
+		t.Errorf("typing 0.35 wrote the line %s times, want 1", got)
+	}
+	p.typeField("region-target", "")
+	wantLine("with the field empty", "")
+	p.typeField("region-target", "0.35")
+	p.click("save-settings")
+	wantLine("after unticking the box", "")
+
+	// A new measurement starts with the box unticked, and the line empty.
+	p.click("save-settings")
+	wantLine("after ticking the box again", stays)
+	first := p.js(`measured.measurement`)
+	p.click("measure")
+	waitFor(t, "the new measurement", func() bool {
+		return p.js(fmt.Sprintf(`typeof measured?.measurement === "string" && measured.measurement !== %s`, first)) == "true"
+	})
+	wantLine("after a new Measure", "")
+	p.wantNothingUncaught()
+}
+
+// Only when a setting differs, and only when it can be stored.
+func TestSaveSettingsBoxShows(t *testing.T) {
+	t.Parallel()
+	p, _, cam := selectPage(t, nil)
+	p.click("set-region")
+	shows := func(when string, want bool) {
+		t.Helper()
+		p.click("measure")
+		p.waitProfileNote(when, measuredNote)
+		if got := p.js(`saveSettingsLabel.checkVisibility()`); got != fmt.Sprint(want) {
+			t.Errorf("%s the box shows: %s, want %v", when, got, want)
+		}
+	}
+	shows("with the profile's settings", false)
+	p.nudge("Shutter darker")
+	shows("with another shutter", true)
+	// The shutter on a value that a profile can't hold.
+	cam.set(func() { cam.settings[camera.Shutter] = offers("bulb", "1/30 1/45") })
+	shows("on bulb", false)
+}
+
+func TestTargetText(t *testing.T) {
+	t.Parallel()
+	cam := newPhotoCamera()
+	p, ts := profilesPage(t, cam, sideProfile())
+	p.wantTargetText("with None", "hidden")
+	p.chooseProfile("side")
+	p.wantTargetText("with side", "Target 0.4, JPEG brightness 0.8.")
+	// Plain text, as it is written every second.
+	if got := p.js(`targetText.role`); got != "null" {
+		t.Errorf("the line's role is %s, want none", got)
+	}
+	for _, tt := range []struct {
+		target, jpegLevel float64
+		want              string
+	}{
+		{0.31, 0.45, "Target 0.31, JPEG brightness 0.45."},
+		{0.31, 0, "Target 0.31, no JPEG brightness yet. Measure a sampling region to set it."},
+		{0, 0.45, "No target yet, JPEG brightness 0.45. Measure a sampling region to set one."},
+		{0, 0, "No target yet. Measure a sampling region to set one."},
+	} {
+		edited := sideProfile()
+		edited.Target = tt.target
+		edited.JPEGLevel = tt.jpegLevel
+		ts.saveProfile(t, edited)
+		p.passTime(time.Second)
+		p.wantTargetText(fmt.Sprintf("after an edit to %v and %v", tt.target, tt.jpegLevel), tt.want)
+	}
+	ts.writeProfileFile(t, "side", "{")
+	p.passTime(time.Second)
+	p.wantTargetText("with the file broken", "hidden")
+	if err := ts.profiles.Delete("side"); err != nil {
+		t.Fatal(err)
+	}
+	p.passTime(time.Second)
+	p.wantTargetText("with the file deleted", "hidden")
 }

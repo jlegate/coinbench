@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -111,6 +112,11 @@ type measureAnswer struct {
 	CarryOver   *carryOver     `json:"carryOver"`
 	AF          bool           `json:"af"`
 	Differs     []difference   `json:"differs"`
+	// What the page's fields start with.
+	Target          float64  `json:"target"`
+	JPEGLevel       float64  `json:"jpegLevel"`
+	FromPhoto       []string `json:"fromPhoto"`
+	CanSaveSettings bool     `json:"canSaveSettings"`
 }
 
 func (ts *testServer) measureBody(t *testing.T, name, body string) measureAnswer {
@@ -131,20 +137,36 @@ func (ts *testServer) measure(t *testing.T, name string, r profile.Region) measu
 	return ts.measureBody(t, name, mustJSON(t, r))
 }
 
-// mustPass checks that a passed and returns its id.
-func (a measureAnswer) mustPass(t *testing.T) string {
+// mustPass checks that a passed and returns it.
+func (a measureAnswer) mustPass(t *testing.T) measureAnswer {
 	t.Helper()
 	if a.code != http.StatusOK || a.Measurement == "" || a.Refused != "" {
 		t.Fatalf("got %d %s, want 200 with a measurement", a.code, a.body)
 	}
-	return a.Measurement
+	return a
 }
 
-// wantRefused checks that a was refused for a reason that has want in it.
+// wantRefused checks that a was refused for a reason that has want in it, and
+// that it offers nothing to save.
 func (a measureAnswer) wantRefused(t *testing.T, want string) {
 	t.Helper()
 	if a.code != http.StatusOK || !strings.Contains(a.Refused, want) || strings.Contains(a.body, "measurement") {
 		t.Errorf("got %d %s, want 200, refused with %q and no measurement", a.code, a.body, want)
+	}
+	for _, key := range []string{"target", "jpegLevel", "fromPhoto", "canSaveSettings"} {
+		if strings.Contains(a.body, `"`+key+`"`) {
+			t.Errorf("got %s, want no %s in a refusal", a.body, key)
+		}
+	}
+}
+
+// answerWith is an answer with the id and numbers that a save takes, for a
+// save whose only fault is the id.
+func answerWith(id string) measureAnswer {
+	return measureAnswer{
+		Measurement: id,
+		Target:      0.4,
+		JPEGLevel:   0.8,
 	}
 }
 
@@ -162,15 +184,30 @@ func (ts *testServer) saveRegion(t *testing.T, name, body string) (int, string) 
 	return resp.StatusCode, strings.TrimSpace(got)
 }
 
-func saveOf(id string) string {
-	return fmt.Sprintf(`{"measurement":%q}`, id)
+// saveRequest is the body of a save.
+type saveRequest struct {
+	Measurement  string  `json:"measurement"`
+	Target       float64 `json:"target"`
+	JPEGLevel    float64 `json:"jpegLevel"`
+	SaveSettings bool    `json:"saveSettings"`
 }
 
-// wantRegionSaved checks that the measurement id saves name and returns the profile
-// in the file.
-func (ts *testServer) wantRegionSaved(t *testing.T, name, id string) profile.Profile {
+// saveOf returns a save that sends back what a offered, as the page does
+// without an edit.
+func saveOf(t *testing.T, a measureAnswer) string {
 	t.Helper()
-	code, body := ts.saveRegion(t, name, saveOf(id))
+	return mustJSON(t, saveRequest{
+		Measurement: a.Measurement,
+		Target:      a.Target,
+		JPEGLevel:   a.JPEGLevel,
+	})
+}
+
+// wantRegionSaved checks that the measurement a saves name, with the numbers it
+// offered, and returns the profile in the file.
+func (ts *testServer) wantRegionSaved(t *testing.T, name string, a measureAnswer) profile.Profile {
+	t.Helper()
+	code, body := ts.saveRegion(t, name, saveOf(t, a))
 	if code != http.StatusOK {
 		t.Fatalf("got %d %s, want 200", code, body)
 	}
@@ -178,14 +215,17 @@ func (ts *testServer) wantRegionSaved(t *testing.T, name, id string) profile.Pro
 	if err != nil {
 		t.Fatal(err)
 	}
+	if p.Target != a.Target || p.JPEGLevel != a.JPEGLevel {
+		t.Errorf("the file has the target %v and the JPEG level %v, want the offered %v and %v", p.Target, p.JPEGLevel, a.Target, a.JPEGLevel)
+	}
 	return p
 }
 
-// wantRefusedSave checks that the save of id is refused, and that the file of
+// wantRefusedSave checks that the save of a is refused, and that the file of
 // name holds before afterwards.
-func (ts *testServer) wantRefusedSave(t *testing.T, name, id string, code int, want, before string) {
+func (ts *testServer) wantRefusedSave(t *testing.T, name string, a measureAnswer, code int, want, before string) {
 	t.Helper()
-	got, body := ts.saveRegion(t, name, saveOf(id))
+	got, body := ts.saveRegion(t, name, saveOf(t, a))
 	if got != code || !strings.Contains(body, want) {
 		t.Errorf("got %d %s, want %d with %q", got, body, code, want)
 	}
@@ -205,6 +245,16 @@ func readText(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// referenceOf returns the reference that a save of r in photo writes.
+func referenceOf(t *testing.T, photo rawtest.Photo, r profile.Region) profile.RB {
+	t.Helper()
+	m := greenOf(t, photo, r)
+	return profile.RB{
+		R: round4(m.R / m.G),
+		B: round4(m.B / m.G),
+	}
 }
 
 // greenOf measures r in photo without the server.
@@ -244,7 +294,7 @@ func TestMeasure(t *testing.T) {
 	ts, cam := startMeasuring(t, regionPhoto(nil), testProfile())
 	before := readText(t, ts.profileFile("macro"))
 	a := ts.measure(t, "macro", clean)
-	if id := a.mustPass(t); len(id) != 26 {
+	if id := a.mustPass(t).Measurement; len(id) != 26 {
 		t.Errorf("the id is %q, want 26 characters from rand.Text()", id)
 	}
 	if a.Region != clean {
@@ -265,10 +315,14 @@ func TestMeasure(t *testing.T) {
 			t.Errorf("got %s, want %s near %v", a.body, c.name, c.want)
 		}
 	}
-	for _, key := range []string{"carryOver", "af", "differs", "refused", "error"} {
+	for _, key := range []string{"carryOver", "af", "differs", "refused", "error", "fromPhoto", "canSaveSettings", "reference"} {
 		if strings.Contains(a.body, `"`+key+`"`) {
 			t.Errorf("got %s, want no %s", a.body, key)
 		}
+	}
+	// The profile's own.
+	if a.Target != 0.4 || a.JPEGLevel != 0.8 {
+		t.Errorf("got %s, want the target 0.4 and the JPEG level 0.8", a.body)
 	}
 	cam.wantPhotos(t, 1)
 	wantFile(t, ts.profileFile("macro"), before)
@@ -340,7 +394,7 @@ func TestMeasureUnevenLimit(t *testing.T) {
 
 func TestMeasureRefusals(t *testing.T) {
 	ts, cam := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	kept := ts.measure(t, "macro", clean).mustPass(t)
 	before := readText(t, ts.profileFile("macro"))
 
 	// The 8 by 8 square in the corner.
@@ -392,7 +446,7 @@ func TestMeasureRefusals(t *testing.T) {
 	}
 	cam.wantPhotos(t, 7)
 	// A refusal replaces nothing.
-	ts.wantRegionSaved(t, "macro", id)
+	ts.wantRegionSaved(t, "macro", kept)
 	if after := readText(t, ts.profileFile("macro")); after == before {
 		t.Error("the save after the refusals changed nothing")
 	}
@@ -502,7 +556,7 @@ func TestMeasureHandWrittenRegion(t *testing.T) {
 	if a.CarryOver != nil {
 		t.Errorf("got %s, want no carry-over", a.body)
 	}
-	if p := ts.wantRegionSaved(t, "macro", a.Measurement); p.Target != 0.312345 || p.JPEGLevel != 0.8 || p.SamplingRegion.X != 0.013 {
+	if p := ts.wantRegionSaved(t, "macro", a); p.Target != 0.312345 || p.JPEGLevel != 0.8 || p.SamplingRegion.X != 0.013 {
 		t.Errorf("saved %+v, want the target and the JPEG level as before and x 0.013", p)
 	}
 }
@@ -564,21 +618,34 @@ func TestMeasureUnfinishedProfile(t *testing.T) {
 		Name:      "bare",
 		Tolerance: profile.MinTolerance,
 	}
-	ts, _ := startMeasuring(t, regionPhoto(brighterRight), bare)
+	photo := regionPhoto(brighterRight)
+	ts, _ := startMeasuring(t, photo, bare)
 	a := ts.measure(t, "bare", clean)
 	a.mustPass(t)
 	if a.CarryOver != nil {
 		t.Errorf("got %s, want no carry-over", a.body)
 	}
-	code, body := ts.saveRegion(t, "bare", saveOf(a.Measurement))
-	want := `{"region":{"x":0.025,"y":0.75,"w":0.1,"h":0.2},"target":0,"jpegLevel":0,"notReady":"the profile has no target yet"}`
+	green := greenOf(t, photo, clean).G
+	if a.Target != round4(green) || a.JPEGLevel != round4(green*plainGain) || !slices.Equal(a.FromPhoto, []string{"target", "jpegLevel"}) {
+		t.Errorf("got %s, want the target %v and the JPEG level %v from the photo", a.body, round4(green), round4(green*plainGain))
+	}
+	code, body := ts.saveRegion(t, "bare", saveOf(t, a))
+	want := fmt.Sprintf(`{"region":{"x":0.025,"y":0.75,"w":0.1,"h":0.2},"target":%v,"jpegLevel":%v}`, a.Target, a.JPEGLevel)
 	if code != http.StatusOK || body != want {
 		t.Errorf("got %d %s, want 200 %s", code, body, want)
 	}
 	wantProfile := bare
 	wantProfile.SamplingRegion = clean
-	if p, err := ts.profiles.Load("bare"); err != nil || p != wantProfile {
+	wantProfile.Target = a.Target
+	wantProfile.JPEGLevel = a.JPEGLevel
+	wantProfile.Reference = referenceOf(t, photo, clean)
+	p, err := ts.profiles.Load("bare")
+	if err != nil || p != wantProfile {
 		t.Errorf("the file has %+v, %v, want %+v", p, err, wantProfile)
+	}
+	// It can take photos now.
+	if err := calibrate.Ready(p); err != nil {
+		t.Errorf("the saved profile is not ready: %v", err)
 	}
 }
 
@@ -592,7 +659,7 @@ func TestMeasureWithoutAProfileFolder(t *testing.T) {
 		method, path, body string
 	}{
 		{"POST", "/api/profiles/macro/measurements", mustJSON(t, clean)},
-		{"PUT", "/api/profiles/macro/region", saveOf("x")},
+		{"PUT", "/api/profiles/macro/region", saveOf(t, answerWith("x"))},
 	} {
 		w := httptest.NewRecorder()
 		routes.ServeHTTP(w, httptest.NewRequest(req.method, req.path, strings.NewReader(req.body)))
@@ -671,7 +738,7 @@ func TestNoMeasurementAfterStop(t *testing.T) {
 // A measurement that fails replaces nothing either.
 func TestMeasureFailureKeepsTheKept(t *testing.T) {
 	ts, cam := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	kept := ts.measure(t, "macro", clean).mustPass(t)
 
 	ts.measureBody(t, "macro", "not JSON").wantError(t, http.StatusBadRequest, "bad request: ")
 	cam.setPhoto(func() { cam.failWith = errors.New("the camera said no") })
@@ -687,7 +754,7 @@ func TestMeasureFailureKeepsTheKept(t *testing.T) {
 	ts.measure(t, "macro", clean).wantError(t, http.StatusConflict, "a JPEG is being made")
 	ts.server.end()
 
-	ts.wantRegionSaved(t, "macro", id)
+	ts.wantRegionSaved(t, "macro", kept)
 }
 
 func TestMeasureWhileAPhotoRuns(t *testing.T) {
@@ -751,7 +818,7 @@ func TestCarryOver(t *testing.T) {
 
 	// background is left of the old region, so darker.
 	a := ts.measure(t, "macro", background)
-	id := a.mustPass(t)
+	a.mustPass(t)
 	oldM, newM := greenOf(t, photo, rightOfBackground), greenOf(t, photo, background)
 	ratio := newM.G / oldM.G
 	want := carryOver{
@@ -765,11 +832,15 @@ func TestCarryOver(t *testing.T) {
 		t.Fatalf("got %s, want the carry-over %+v, darker by over 0.2 stop", a.body, want)
 	}
 
-	saved := ts.wantRegionSaved(t, "macro", id)
+	if a.Target != want.Target || a.JPEGLevel != want.JPEGLevel || a.FromPhoto != nil {
+		t.Errorf("got %s, want the carried numbers in the fields, none from the photo", a.body)
+	}
+	saved := ts.wantRegionSaved(t, "macro", a)
 	wantProfile := old
 	wantProfile.SamplingRegion = background
 	wantProfile.Target = want.Target
 	wantProfile.JPEGLevel = want.JPEGLevel
+	wantProfile.Reference = referenceOf(t, photo, background)
 	if saved != wantProfile {
 		t.Errorf("saved %+v, want %+v", saved, wantProfile)
 	}
@@ -803,15 +874,23 @@ func TestNoCarryOver(t *testing.T) {
 		"no target, old region on a coin": noTargetOnCoin,
 	} {
 		t.Run(name, func(t *testing.T) {
-			ts, _ := startMeasuring(t, regionPhoto(brighterRight), p)
+			photo := regionPhoto(brighterRight)
+			ts, _ := startMeasuring(t, photo, p)
 			a := ts.measure(t, "macro", rightOfBackground)
 			a.mustPass(t)
 			if a.CarryOver != nil {
 				t.Errorf("got %s, want no carry-over", a.body)
 			}
-			saved := ts.wantRegionSaved(t, "macro", a.Measurement)
+			saved := ts.wantRegionSaved(t, "macro", a)
 			want := p
 			want.SamplingRegion = rightOfBackground
+			want.Reference = referenceOf(t, photo, rightOfBackground)
+			// The numbers from the photo, where the profile has none.
+			want.Target = a.Target
+			want.JPEGLevel = a.JPEGLevel
+			if p.Target != 0 && (a.Target != p.Target || a.JPEGLevel != p.JPEGLevel) {
+				t.Errorf("got %s, want the profile's numbers", a.body)
+			}
 			if saved != want {
 				t.Errorf("saved %+v, want %+v", saved, want)
 			}
@@ -819,24 +898,37 @@ func TestNoCarryOver(t *testing.T) {
 	}
 }
 
-// A number that is 0 stays 0, also when the place is darker.
+// A number that is 0 is not carried over, also when the place is darker. The
+// field starts with the photo's for it.
 func TestCarryOverOfOneNumber(t *testing.T) {
 	targetAlone := testProfile()
 	targetAlone.JPEGLevel = 0
-	ts, _ := startMeasuring(t, regionPhoto(brighterRight), targetAlone)
+	photo := regionPhoto(brighterRight)
+	ts, _ := startMeasuring(t, photo, targetAlone)
 	a := ts.measure(t, "macro", rightOfBackground)
 	a.mustPass(t)
-	if c := a.CarryOver; c == nil || !(c.Target > 0.4) || c.JPEGLevel != 0 || c.OldJPEGLevel != 0 {
-		t.Errorf("got %s, want a higher target and a JPEG level of 0", a.body)
+	c := a.CarryOver
+	if c == nil || !(c.Target > 0.4) || c.JPEGLevel != 0 || c.OldJPEGLevel != 0 {
+		t.Fatalf("got %s, want a higher target and a JPEG level of 0", a.body)
+	}
+	green := greenOf(t, photo, rightOfBackground).G
+	if a.Target != c.Target || a.JPEGLevel != round4(green*plainGain) || !slices.Equal(a.FromPhoto, []string{"jpegLevel"}) {
+		t.Errorf("got %s, want the carried target and the JPEG level from the photo", a.body)
 	}
 
 	jpegAlone := testProfile()
 	jpegAlone.Target = 0
-	ts, _ = startMeasuring(t, regionPhoto(stepRight(0.25)), jpegAlone)
+	photo = regionPhoto(stepRight(0.25))
+	ts, _ = startMeasuring(t, photo, jpegAlone)
 	a = ts.measure(t, "macro", rightOfBackground)
 	a.mustPass(t)
-	if c := a.CarryOver; c == nil || !(c.JPEGLevel < 0.21) || c.Target != 0 || c.OldTarget != 0 {
-		t.Errorf("got %s, want a lower JPEG level and a target of 0", a.body)
+	c = a.CarryOver
+	if c == nil || !(c.JPEGLevel < 0.21) || c.Target != 0 || c.OldTarget != 0 {
+		t.Fatalf("got %s, want a lower JPEG level and a target of 0", a.body)
+	}
+	green = greenOf(t, photo, rightOfBackground).G
+	if a.Target != round4(green) || a.JPEGLevel != c.JPEGLevel || !slices.Equal(a.FromPhoto, []string{"target"}) {
+		t.Errorf("got %s, want the target from the photo and the carried JPEG level", a.body)
 	}
 }
 
@@ -952,13 +1044,15 @@ func TestSaveRegion(t *testing.T) {
 	p.Reference = profile.RB{R: 0.6, B: 0.7}
 	p.ISO = "100"
 	ts, _ := startMeasuring(t, regionPhoto(nil), p)
-	id := ts.measure(t, "macro", clean).mustPass(t)
-	code, body := ts.saveRegion(t, "macro", saveOf(id))
+	a := ts.measure(t, "macro", clean).mustPass(t)
+	code, body := ts.saveRegion(t, "macro", saveOf(t, a))
 	if want := `{"region":{"x":0.025,"y":0.75,"w":0.1,"h":0.2},"target":0.4,"jpegLevel":0.8}`; code != http.StatusOK || body != want {
 		t.Errorf("got %d %s, want 200 %s", code, body, want)
 	}
+	// The reference is the new region's, and the tint stays.
 	want := p
 	want.SamplingRegion = clean
+	want.Reference = referenceOf(t, regionPhoto(nil), clean)
 	if got, err := ts.profiles.Load("macro"); err != nil || got != want {
 		t.Errorf("the file has %+v, %v, want %+v", got, err, want)
 	}
@@ -969,13 +1063,13 @@ func TestSaveRegionRefused(t *testing.T) {
 	other := testProfile()
 	other.Name = "other"
 	ts.saveProfile(t, other)
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	a := ts.measure(t, "macro", clean).mustPass(t)
 	before := readText(t, ts.profileFile("macro"))
 	const again = "this measurement is not the newest one any more, or coinbench was started again. Measure again"
 
-	ts.wantRefusedSave(t, "macro", "nope", http.StatusConflict, again, before)
-	ts.wantRefusedSave(t, "other", id, http.StatusConflict, again, readText(t, ts.profileFile("other")))
-	ts.wantRefusedSave(t, "a%2Fb", id, http.StatusConflict, again, "")
+	ts.wantRefusedSave(t, "macro", answerWith("nope"), http.StatusConflict, again, before)
+	ts.wantRefusedSave(t, "other", a, http.StatusConflict, again, readText(t, ts.profileFile("other")))
+	ts.wantRefusedSave(t, "a%2Fb", a, http.StatusConflict, again, "")
 	for _, body := range []string{`{}`, `{"measurement":""}`} {
 		if code, got := ts.saveRegion(t, "macro", body); code != http.StatusBadRequest || got != `{"error":"the request names no measurement"}` {
 			t.Errorf("%s: got %d %s, want 400", body, code, got)
@@ -987,7 +1081,7 @@ func TestSaveRegionRefused(t *testing.T) {
 	wantFile(t, ts.profileFile("macro"), before)
 
 	// Still the kept one.
-	ts.wantRegionSaved(t, "macro", id)
+	ts.wantRegionSaved(t, "macro", a)
 }
 
 func TestSaveRegionOnlyTheNewest(t *testing.T) {
@@ -1010,9 +1104,9 @@ func TestSaveRegionOnlyTheNewest(t *testing.T) {
 	// Used once, also when the save changed nothing in the file: the file has
 	// background before the first turn.
 	for _, r := range []profile.Region{background, clean} {
-		id := ts.measure(t, "macro", r).mustPass(t)
-		ts.wantRegionSaved(t, "macro", id)
-		ts.wantRefusedSave(t, "macro", id, http.StatusConflict, again, readText(t, ts.profileFile("macro")))
+		a := ts.measure(t, "macro", r).mustPass(t)
+		ts.wantRegionSaved(t, "macro", a)
+		ts.wantRefusedSave(t, "macro", a, http.StatusConflict, again, readText(t, ts.profileFile("macro")))
 	}
 }
 
@@ -1044,16 +1138,16 @@ func TestSaveRegionAfterTheFileChanged(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
-			id := ts.measure(t, "macro", clean).mustPass(t)
+			a := ts.measure(t, "macro", clean).mustPass(t)
 			tt.change(t, ts)
 			if tt.gone {
-				ts.wantRefusedSave(t, "macro", id, tt.code, tt.want, "")
+				ts.wantRefusedSave(t, "macro", a, tt.code, tt.want, "")
 				if _, err := os.Stat(ts.profileFile("macro")); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the profile is back: %v", err)
 				}
 				return
 			}
-			ts.wantRefusedSave(t, "macro", id, tt.code, tt.want, readText(t, ts.profileFile("macro")))
+			ts.wantRefusedSave(t, "macro", a, tt.code, tt.want, readText(t, ts.profileFile("macro")))
 		})
 	}
 }
@@ -1061,10 +1155,10 @@ func TestSaveRegionAfterTheFileChanged(t *testing.T) {
 // The comparison is of values, not of bytes.
 func TestSaveRegionAfterTheFileWasRewritten(t *testing.T) {
 	ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	a := ts.measure(t, "macro", clean).mustPass(t)
 	ts.writeProfileFile(t, "macro", `{"tolerance":0.2,"jpegLevel":0.8,"target":0.4,`+
 		`"samplingRegion":{"h":0.4,"w":0.1,"y":0.3,"x":0.03},"name":"macro"}`)
-	if p := ts.wantRegionSaved(t, "macro", id); p.SamplingRegion != clean {
+	if p := ts.wantRegionSaved(t, "macro", a); p.SamplingRegion != clean {
 		t.Errorf("saved %+v, want the region %+v", p, clean)
 	}
 }
@@ -1072,11 +1166,11 @@ func TestSaveRegionAfterTheFileWasRewritten(t *testing.T) {
 // Stands for a restart of coinbench.
 func TestSaveRegionOnANewServer(t *testing.T) {
 	ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	a := ts.measure(t, "macro", clean).mustPass(t)
 	before := readText(t, ts.profileFile("macro"))
 	routes := New(ts.session, ts.dir, ts.profiles, nil).routes()
 	w := httptest.NewRecorder()
-	routes.ServeHTTP(w, httptest.NewRequest("PUT", "/api/profiles/macro/region", strings.NewReader(saveOf(id))))
+	routes.ServeHTTP(w, httptest.NewRequest("PUT", "/api/profiles/macro/region", strings.NewReader(saveOf(t, a))))
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "Measure again") {
 		t.Errorf("got %d %s, want 409", w.Code, w.Body)
 	}
@@ -1086,15 +1180,15 @@ func TestSaveRegionOnANewServer(t *testing.T) {
 func TestSaveRegionFails(t *testing.T) {
 	skipAsRoot(t)
 	ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	a := ts.measure(t, "macro", clean).mustPass(t)
 	before := readText(t, ts.profileFile("macro"))
 	readOnly(t, ts.profiles.Dir)
-	ts.wantRefusedSave(t, "macro", id, http.StatusInternalServerError, "permission denied", before)
+	ts.wantRefusedSave(t, "macro", a, http.StatusInternalServerError, "permission denied", before)
 }
 
 func TestSaveRegionDuringAPhoto(t *testing.T) {
 	ts, cam := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	a := ts.measure(t, "macro", clean).mustPass(t)
 	letGo := hold(t, cam)
 	done := make(chan struct{})
 	go func() {
@@ -1102,44 +1196,44 @@ func TestSaveRegionDuringAPhoto(t *testing.T) {
 		ts.capture(t, captureOf("1", "obverse", false))
 	}()
 	cam.waitPhotos(t, 2)
-	ts.wantRegionSaved(t, "macro", id)
+	ts.wantRegionSaved(t, "macro", a)
 	letGo()
 	<-done
 
-	id = ts.measure(t, "macro", background).mustPass(t)
+	a = ts.measure(t, "macro", background).mustPass(t)
 	if _, ok := ts.server.begin(jpegJob); !ok {
 		t.Fatal("the slot is taken")
 	}
 	defer ts.server.end()
-	ts.wantRegionSaved(t, "macro", id)
+	ts.wantRegionSaved(t, "macro", a)
 }
 
 func TestSaveRegionUnreadable(t *testing.T) {
 	skipAsRoot(t)
 	ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	a := ts.measure(t, "macro", clean).mustPass(t)
 	before := readText(t, ts.profileFile("macro"))
 	if err := os.Chmod(ts.profileFile("macro"), 0); err != nil {
 		t.Fatal(err)
 	}
-	ts.wantRefusedSave(t, "macro", id, http.StatusInternalServerError, "open ", "")
+	ts.wantRefusedSave(t, "macro", a, http.StatusInternalServerError, "open ", "")
 	if err := os.Chmod(ts.profileFile("macro"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	wantFile(t, ts.profileFile("macro"), before)
 	// The measurement was not used up.
-	ts.wantRegionSaved(t, "macro", id)
+	ts.wantRegionSaved(t, "macro", a)
 }
 
 func TestSaveRegionTwiceAtOnce(t *testing.T) {
 	ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
-	id := ts.measure(t, "macro", clean).mustPass(t)
+	a := ts.measure(t, "macro", clean).mustPass(t)
 	codes := make([]int, 2)
 	bodies := make([]string, 2)
 	var wg sync.WaitGroup
 	for i := range codes {
 		wg.Go(func() {
-			codes[i], bodies[i] = ts.saveRegion(t, "macro", saveOf(id))
+			codes[i], bodies[i] = ts.saveRegion(t, "macro", saveOf(t, a))
 		})
 	}
 	wg.Wait()
@@ -1149,4 +1243,476 @@ func TestSaveRegionTwiceAtOnce(t *testing.T) {
 	if codes[0]+codes[1] != http.StatusOK+http.StatusConflict || !strings.Contains(bodies[refused], "not the newest one any more") {
 		t.Errorf("got %v %q, want one 200 and one 409 that says to measure again", codes, bodies)
 	}
+}
+
+// A profile with one of the two numbers gets the other from the photo.
+func TestMeasureFillsInOneNumber(t *testing.T) {
+	photo := regionPhoto(nil)
+	green := greenOf(t, photo, clean).G
+	targetAlone := testProfile()
+	targetAlone.JPEGLevel = 0
+	jpegAlone := testProfile()
+	jpegAlone.Target = 0
+	for _, tt := range []struct {
+		name      string
+		p         profile.Profile
+		target    float64
+		jpegLevel float64
+		fromPhoto []string
+	}{
+		{"a target alone", targetAlone, 0.4, round4(green * plainGain), []string{"jpegLevel"}},
+		{"a JPEG level alone", jpegAlone, round4(green), 0.8, []string{"target"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, _ := startMeasuring(t, photo, tt.p)
+			a := ts.measure(t, "macro", clean).mustPass(t)
+			if a.Target != tt.target || a.JPEGLevel != tt.jpegLevel || !slices.Equal(a.FromPhoto, tt.fromPhoto) {
+				t.Errorf("got %s, want the target %v, the JPEG level %v and %v from the photo", a.body, tt.target, tt.jpegLevel, tt.fromPhoto)
+			}
+			if p := ts.wantRegionSaved(t, "macro", a); calibrate.Ready(p) != nil {
+				t.Errorf("saved %+v, which can't take photos", p)
+			}
+		})
+	}
+}
+
+// Green times 1.62 would pass 1, so the JPEG level is 1.
+func TestMeasureFillsInABrightBackground(t *testing.T) {
+	photo := regionPhoto(nil)
+	photo.Background = [3]float64{0.6, 0.7, 0.65}
+	green := greenOf(t, photo, clean).G
+	if !(green*plainGain > 1) {
+		t.Fatalf("the green %v is too dark for this test", green)
+	}
+	bare := profile.Profile{
+		Name:      "bare",
+		Tolerance: profile.MinTolerance,
+	}
+	ts, _ := startMeasuring(t, photo, bare)
+	a := ts.measure(t, "bare", clean).mustPass(t)
+	if a.Target != round4(green) || a.JPEGLevel != 1 {
+		t.Errorf("got %s, want the target %v and the JPEG level 1", a.body, round4(green))
+	}
+	ts.wantRegionSaved(t, "bare", a)
+}
+
+func TestSaveRegionEditedNumbers(t *testing.T) {
+	p := testProfile()
+	p.Tint = profile.RB{R: 0.9, B: 1.1}
+	p.ISO = "100"
+	photo := regionPhoto(nil)
+	ts, _ := startMeasuring(t, photo, p)
+	a := ts.measure(t, "macro", clean).mustPass(t)
+	code, body := ts.saveRegion(t, "macro", mustJSON(t, saveRequest{
+		Measurement: a.Measurement,
+		Target:      0.3123456,
+		JPEGLevel:   0.55,
+	}))
+	if want := `{"region":{"x":0.025,"y":0.75,"w":0.1,"h":0.2},"target":0.3123456,"jpegLevel":0.55}`; code != http.StatusOK || body != want {
+		t.Errorf("got %d %s, want 200 %s", code, body, want)
+	}
+	want := p
+	want.SamplingRegion = clean
+	want.Target = 0.3123456
+	want.JPEGLevel = 0.55
+	want.Reference = referenceOf(t, photo, clean)
+	// The background's red over green and blue over green.
+	if !(math.Abs(want.Reference.R-0.75) < 0.01 && math.Abs(want.Reference.B-0.875) < 0.01) {
+		t.Errorf("the reference is %+v, want about 0.75 and 0.875", want.Reference)
+	}
+	if got, err := ts.profiles.Load("macro"); err != nil || got != want {
+		t.Errorf("the file has %+v, %v, want %+v", got, err, want)
+	}
+}
+
+// Every refusal leaves the file as it was and the measurement kept.
+func TestSaveRegionBadNumbers(t *testing.T) {
+	ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
+	a := ts.measure(t, "macro", clean).mustPass(t)
+	before := readText(t, ts.profileFile("macro"))
+	const (
+		noTarget   = "the profile has no target yet"
+		targetRule = "the target must be above 0 and below 1"
+		jpegRule   = "the JPEG level must be above 0 and at most 1"
+		needs      = "the save needs a target and a JPEG brightness"
+		bad        = "bad request: "
+	)
+	for _, tt := range []struct {
+		target, jpegLevel string // as JSON, or empty to leave the key out
+		want              string
+	}{
+		{"0", "0.8", noTarget},
+		{"-0", "0.8", noTarget},
+		{"-0.1", "0.8", targetRule},
+		{"1", "0.8", targetRule},
+		{"1.5", "0.8", targetRule},
+		{`"0.4"`, "0.8", bad},
+		{`"abc"`, "0.8", bad},
+		{"true", "0.8", bad},
+		{"[]", "0.8", bad},
+		{"1e999", "0.8", bad},
+		{"null", "0.8", needs},
+		{"", "0.8", needs},
+		{"0.4", "0", noTarget},
+		{"0.4", "-0", noTarget},
+		{"0.4", "-0.1", jpegRule},
+		{"0.4", "1.01", jpegRule},
+		{"0.4", `"0.8"`, bad},
+		{"0.4", "null", needs},
+		{"0.4", "", needs},
+	} {
+		body := `{"measurement":"` + a.Measurement + `"`
+		if tt.target != "" {
+			body += `,"target":` + tt.target
+		}
+		if tt.jpegLevel != "" {
+			body += `,"jpegLevel":` + tt.jpegLevel
+		}
+		body += "}"
+		code, got := ts.saveRegion(t, "macro", body)
+		if code != http.StatusBadRequest || !strings.Contains(got, tt.want) {
+			t.Errorf("%s: got %d %s, want 400 with %q", body, code, got, tt.want)
+		}
+		wantFile(t, ts.profileFile("macro"), before)
+	}
+	ts.wantRegionSaved(t, "macro", a)
+}
+
+func TestSaveRegionEdgeNumbers(t *testing.T) {
+	ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
+	for _, numbers := range [][2]float64{
+		{0.4, 1},
+		{0.9999, 0.8},
+		{0.0001, 0.8},
+		{0.4, 0.0001},
+	} {
+		a := ts.measure(t, "macro", clean).mustPass(t)
+		a.Target, a.JPEGLevel = numbers[0], numbers[1]
+		ts.wantRegionSaved(t, "macro", a)
+	}
+}
+
+// A save that fails keeps the old target.
+func TestSaveRegionFailureKeepsTheTarget(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		prepare func(*testing.T, *testServer, *measureAnswer)
+		save    string // the profile that is saved
+		code    int
+	}{
+		{"a folder that can't be written", func(t *testing.T, ts *testServer, _ *measureAnswer) {
+			skipAsRoot(t)
+			readOnly(t, ts.profiles.Dir)
+		}, "macro", http.StatusInternalServerError},
+		{"an old id", func(t *testing.T, ts *testServer, a *measureAnswer) { a.Measurement = "old" }, "macro", http.StatusConflict},
+		{"another profile's name", nil, "other", http.StatusConflict},
+		{"a file changed by hand", func(t *testing.T, ts *testServer, _ *measureAnswer) {
+			edited := testProfile()
+			edited.Tolerance = 0.3
+			ts.saveProfile(t, edited)
+		}, "macro", http.StatusConflict},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, _ := startMeasuring(t, regionPhoto(nil), testProfile())
+			other := testProfile()
+			other.Name = "other"
+			ts.saveProfile(t, other)
+			a := ts.measure(t, "macro", clean).mustPass(t)
+			if tt.prepare != nil {
+				tt.prepare(t, ts, &a)
+			}
+			before := readText(t, ts.profileFile(tt.save))
+			a.Target = 0.3
+			ts.wantRefusedSave(t, tt.save, a, tt.code, "", before)
+			if p, err := ts.profiles.Load(tt.save); err != nil || p.Target != 0.4 {
+				t.Errorf("the file has %+v, %v, want the target 0.4", p, err)
+			}
+		})
+	}
+}
+
+// settingsSaveOf returns a save of what a offered that also stores the photo's
+// settings, as with the page's checkbox ticked.
+func settingsSaveOf(t *testing.T, a measureAnswer) string {
+	t.Helper()
+	return mustJSON(t, saveRequest{
+		Measurement:  a.Measurement,
+		Target:       a.Target,
+		JPEGLevel:    a.JPEGLevel,
+		SaveSettings: true,
+	})
+}
+
+// settingsOf returns p's ISO, shutter and aperture.
+func settingsOf(p profile.Profile) [3]string {
+	return [3]string{p.ISO, p.Shutter, p.Aperture}
+}
+
+// The camera is at ISO 100, 1/60 and aperture 8, among its choices, unless a
+// case changes it.
+func TestSaveRegionWithSettings(t *testing.T) {
+	const cantSave = "the photo has no settings that can be saved in the profile"
+	for _, tt := range []struct {
+		name     string
+		settings [3]string // the profile's ISO, shutter and aperture
+		target   float64
+		change   func(*photoCamera)
+		failing  bool      // the shutter can't be read
+		can      bool      // whether the answer has canSaveSettings
+		saved    [3]string // the file's settings after a save with them
+	}{
+		{
+			name:     "the shutter, no target",
+			settings: [3]string{"100", "1/30", "8"},
+			can:      true,
+			saved:    [3]string{"100", "1/60", "8"},
+		},
+		{
+			name:     "all three, no target",
+			settings: [3]string{"400", "1/30", "11"},
+			can:      true,
+			saved:    [3]string{"100", "1/60", "8"},
+		},
+		{
+			name:     "the shutter, with a target",
+			settings: [3]string{"100", "1/30", "8"},
+			target:   0.4,
+			can:      true,
+			saved:    [3]string{"100", "1/60", "8"},
+		},
+		{
+			name:     "no aperture in the profile",
+			settings: [3]string{"100", "1/30", ""},
+			can:      true,
+			saved:    [3]string{"100", "1/60", ""},
+		},
+		{
+			name:     "the profile's own settings",
+			settings: [3]string{"100", "1/60", "8"},
+		},
+		{
+			name:     "a shutter that the camera doesn't offer",
+			settings: [3]string{"400", "1/30", "8"},
+			change: func(cam *photoCamera) {
+				cam.settings[camera.Shutter] = offers("bulb", "1/30 1/60")
+			},
+		},
+		{
+			name:     "a shutter that can't be read",
+			settings: [3]string{"400", "1/60", "8"},
+			failing:  true,
+		},
+		{
+			name:     "a lens without contacts",
+			settings: [3]string{"100", "1/30", "8"},
+			change: func(cam *photoCamera) {
+				cam.settings[camera.Aperture] = setting{Value: "implicit auto"}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			photos := newPhotoCamera()
+			photos.data = regionPhoto(nil).DNG()
+			if tt.change != nil {
+				photos.set(func() { tt.change(photos) })
+			}
+			var cam camera.Camera = photos
+			if tt.failing {
+				cam = noShutterCamera{photos}
+			}
+			ts := startConnected(t, cam)
+			p := testProfile()
+			p.ISO, p.Shutter, p.Aperture = tt.settings[0], tt.settings[1], tt.settings[2]
+			p.Target = tt.target
+			ts.saveProfile(t, p)
+			a := ts.measure(t, "macro", clean).mustPass(t)
+			if a.CanSaveSettings != tt.can {
+				t.Errorf("got %s, want canSaveSettings %v", a.body, tt.can)
+			}
+			before := readText(t, ts.profileFile("macro"))
+			if !tt.can {
+				if code, body := ts.saveRegion(t, "macro", settingsSaveOf(t, a)); code != http.StatusBadRequest || !strings.Contains(body, cantSave) {
+					t.Errorf("with the settings: got %d %s, want 400 %q", code, body, cantSave)
+				}
+				wantFile(t, ts.profileFile("macro"), before)
+				if saved := ts.wantRegionSaved(t, "macro", a); settingsOf(saved) != tt.settings {
+					t.Errorf("saved %+v, want the profile's settings %v", saved, tt.settings)
+				}
+				return
+			}
+			// A refused number stores nothing either.
+			refused := a
+			refused.Target = 0
+			if code, body := ts.saveRegion(t, "macro", settingsSaveOf(t, refused)); code != http.StatusBadRequest {
+				t.Errorf("with the target 0: got %d %s, want 400", code, body)
+			}
+			wantFile(t, ts.profileFile("macro"), before)
+			if code, body := ts.saveRegion(t, "macro", settingsSaveOf(t, a)); code != http.StatusOK {
+				t.Fatalf("got %d %s, want 200", code, body)
+			}
+			saved, err := ts.profiles.Load("macro")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if settingsOf(saved) != tt.saved || saved.Target != a.Target {
+				t.Errorf("saved %+v, want the settings %v and the target %v", saved, tt.saved, a.Target)
+			}
+		})
+	}
+}
+
+// Without the checkbox a profile keeps its settings, also when the target is
+// carried over, and when it is the photo's.
+func TestSaveRegionKeepsSettings(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		target    float64  // the profile's
+		fromPhoto []string // in the answer
+	}{
+		{
+			name:   "a carried target",
+			target: 0.4,
+		},
+		{
+			name:      "no target yet",
+			target:    0,
+			fromPhoto: []string{"target"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := sideProfile()
+			p.Name = "macro"
+			p.SamplingRegion = rightOfBackground
+			p.Target = tt.target
+			ts, _ := startMeasuring(t, regionPhoto(brighterRight), p)
+			a := ts.measure(t, "macro", background).mustPass(t)
+			if a.CarryOver == nil || !a.CanSaveSettings || !slices.Equal(a.FromPhoto, tt.fromPhoto) {
+				t.Fatalf("got %s, want a carry-over, canSaveSettings and fromPhoto %v", a.body, tt.fromPhoto)
+			}
+			saved := ts.wantRegionSaved(t, "macro", a)
+			if settingsOf(saved) != settingsOf(p) {
+				t.Errorf("saved %+v, want the settings %v", saved, settingsOf(p))
+			}
+		})
+	}
+}
+
+// Only true stores the settings. encoding/json takes null as false.
+func TestSaveRegionSaveSettingsValues(t *testing.T) {
+	p := sideProfile()
+	p.Name = "macro"
+	p.Target = 0
+	for _, tt := range []struct {
+		saveSettings string // as JSON, or empty to leave the key out
+		code         int
+		stored       bool
+	}{
+		{
+			saveSettings: "true",
+			code:         http.StatusOK,
+			stored:       true,
+		},
+		{
+			saveSettings: "false",
+			code:         http.StatusOK,
+		},
+		{
+			saveSettings: "",
+			code:         http.StatusOK,
+		},
+		{
+			saveSettings: "null",
+			code:         http.StatusOK,
+		},
+		{
+			saveSettings: `"true"`,
+			code:         http.StatusBadRequest,
+		},
+		{
+			saveSettings: "1",
+			code:         http.StatusBadRequest,
+		},
+		{
+			saveSettings: "{}",
+			code:         http.StatusBadRequest,
+		},
+	} {
+		t.Run(cmp.Or(tt.saveSettings, "none"), func(t *testing.T) {
+			ts, _ := startMeasuring(t, regionPhoto(nil), p)
+			a := ts.measure(t, "macro", clean).mustPass(t)
+			if !a.CanSaveSettings {
+				t.Fatalf("got %s, want canSaveSettings", a.body)
+			}
+			before := readText(t, ts.profileFile("macro"))
+			req := map[string]any{
+				"measurement": a.Measurement,
+				"target":      a.Target,
+				"jpegLevel":   a.JPEGLevel,
+			}
+			if tt.saveSettings != "" {
+				req["saveSettings"] = json.RawMessage(tt.saveSettings)
+			}
+			code, got := ts.saveRegion(t, "macro", mustJSON(t, req))
+			if code != tt.code {
+				t.Fatalf("got %d %s, want %d", code, got, tt.code)
+			}
+			if code != http.StatusOK {
+				wantFile(t, ts.profileFile("macro"), before)
+				return
+			}
+			saved, err := ts.profiles.Load("macro")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := settingsOf(p)
+			if tt.stored {
+				want = [3]string{"100", "1/60", "8"}
+			}
+			if settingsOf(saved) != want || saved.Target != a.Target {
+				t.Errorf("saved %+v, want the settings %v and the target %v", saved, want, a.Target)
+			}
+		})
+	}
+}
+
+// The save stores the photo's settings, not the camera's after a change.
+func TestSaveRegionWithSettingsAfterTheCameraChanged(t *testing.T) {
+	p := sideProfile()
+	p.Name = "macro"
+	p.Target = 0
+	ts, cam := startMeasuring(t, regionPhoto(nil), p)
+	a := ts.measure(t, "macro", clean).mustPass(t)
+	if !a.CanSaveSettings {
+		t.Fatalf("got %s, want canSaveSettings", a.body)
+	}
+	cam.set(func() { cam.settings[camera.Shutter] = offers("1/90", "1/30 1/45 1/60 1/90 1/125") })
+	if code, body := ts.saveRegion(t, "macro", settingsSaveOf(t, a)); code != http.StatusOK {
+		t.Fatalf("got %d %s, want 200", code, body)
+	}
+	saved, err := ts.profiles.Load("macro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [3]string{"100", "1/60", "8"}; settingsOf(saved) != want {
+		t.Errorf("saved %+v, want the photo's settings %v", saved, want)
+	}
+}
+
+func TestSaveRegionWithSettingsAfterTheFileChanged(t *testing.T) {
+	p := sideProfile()
+	p.Name = "macro"
+	p.Target = 0
+	ts, _ := startMeasuring(t, regionPhoto(nil), p)
+	a := ts.measure(t, "macro", clean).mustPass(t)
+	if !a.CanSaveSettings {
+		t.Fatalf("got %s, want canSaveSettings", a.body)
+	}
+	edited := p
+	edited.Tolerance = 0.3
+	ts.saveProfile(t, edited)
+	before := readText(t, ts.profileFile("macro"))
+	if code, body := ts.saveRegion(t, "macro", settingsSaveOf(t, a)); code != http.StatusConflict {
+		t.Errorf("got %d %s, want 409", code, body)
+	}
+	wantFile(t, ts.profileFile("macro"), before)
 }

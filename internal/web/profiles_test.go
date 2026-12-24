@@ -70,6 +70,10 @@ func TestProfilesList(t *testing.T) {
 	noAperture.Name = "macro"
 	noAperture.Aperture = ""
 	ts.saveProfile(t, noAperture)
+	jpegAlone := testProfile()
+	jpegAlone.Name = "jpeg"
+	jpegAlone.Target = 0
+	ts.saveProfile(t, jpegAlone)
 	// As made by POST /api/profiles, without a region.
 	ts.saveProfile(t, profile.Profile{
 		Name:      "bare",
@@ -80,8 +84,9 @@ func TestProfilesList(t *testing.T) {
 	}
 	const region = `"samplingRegion":{"x":0.03,"y":0.3,"w":0.1,"h":0.4}`
 	ts.wantProfiles(t, `{"profiles":[{"name":"bare"},{"name":"broken","error":"broken.json: jsontext: unexpected EOF after offset 1"},`+
-		`{"name":"macro","iso":"400","shutter":"1/30",`+region+`},`+
-		`{"name":"side","iso":"400","aperture":"11","shutter":"1/30",`+region+`}]}`)
+		`{"name":"jpeg",`+region+`,"jpegLevel":0.8},`+
+		`{"name":"macro","iso":"400","shutter":"1/30",`+region+`,"target":0.4,"jpegLevel":0.8},`+
+		`{"name":"side","iso":"400","aperture":"11","shutter":"1/30",`+region+`,"target":0.4,"jpegLevel":0.8}]}`)
 }
 
 // wantReply sends a request and checks the status and the whole body.
