@@ -116,11 +116,40 @@ h1 {
 /* Each on a line of its own. */
 #measure,
 #cancel-region,
-#region-values span {
+#region-values span,
+/* A plain "display: block" would show the hidden checkbox. */
+#region-result label:not([hidden]),
+#region-result input[type="number"],
+#use-green,
+#green-note,
+#region-numbers-hint,
+#save-region {
   display: block;
 }
 
-#region-values .warning {
+#use-green,
+#region-result label,
+#save-region {
+  margin-top: 0.5rem;
+}
+
+#target-warning,
+#keep-target {
+  margin: 0.5rem 0 0;
+}
+
+/* Without the arrows that would step a number by 1, to the edge of its range:
+   the first is Firefox's way, the second Chrome's. */
+#region-result input[type="number"] {
+  appearance: textfield;
+}
+
+#region-result input[type="number"]::-webkit-inner-spin-button {
+  appearance: none;
+}
+
+#region-values .warning,
+#target-warning {
   font-weight: bold;
 }
 

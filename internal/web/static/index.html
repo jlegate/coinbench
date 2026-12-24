@@ -59,6 +59,8 @@
       </p>
       <!-- What the chosen profile's file has as its sampling region, which the picture outlines. -->
       <p id="region-text" hidden></p>
+      <!-- What the chosen profile's file has as its target and JPEG brightness. -->
+      <p id="target-text" hidden></p>
       <button id="set-region" type="button" disabled>Set sampling region</button>
       <!-- While it shows, a drag on the picture draws the region, and a click doesn't magnify. -->
       <fieldset id="region-group" aria-describedby="region-hint zoom-note" hidden>
@@ -81,7 +83,23 @@
         <!-- Shows while a measurement of the region on the screen has passed. -->
         <div id="region-result" hidden>
           <p id="region-values"></p>
-          <button id="save-region" type="button" aria-describedby="region-values">Save</button>
+          <label for="region-target">Target</label>
+          <input id="region-target" type="number" required min="0.0001" max="0.9999" step="any" autocomplete="off"
+            aria-describedby="region-numbers-hint target-warning">
+          <button id="use-green" type="button" aria-describedby="green-note">Use this photo's green</button>
+          <!-- The photo's green, and the settings of the photo that differ from the profile's. -->
+          <span id="green-note"></span>
+          <label for="region-jpeg-level">Background brightness in the JPEG</label>
+          <input id="region-jpeg-level" type="number" required min="0.0001" max="1" step="any" autocomplete="off"
+            aria-describedby="region-numbers-hint">
+          <span id="region-numbers-hint">The target is the background's green in the RAW file, from 0.0001 to 0.9999.
+            The JPEG brightness is the background's in the JPEG, from 0.0001 to 1.</span>
+          <p id="target-warning" role="status"></p>
+          <!-- Shows only when the photo's settings differ from the profile's and can be stored in it. -->
+          <label id="save-settings-label"><input id="save-settings" type="checkbox" aria-describedby="green-note keep-target"> Also save this photo's settings in the profile</label>
+          <!-- Says so while the settings would be saved beside a target that isn't this photo's. -->
+          <p id="keep-target" role="status"></p>
+          <button id="save-region" type="button" aria-describedby="region-values green-note target-warning keep-target">Save</button>
         </div>
         <!-- Shows after a small drag on the picture while a measurement has passed. -->
         <p id="region-question" hidden>

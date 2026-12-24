@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/jlegate/coinbench/internal/calibrate"
@@ -185,7 +186,7 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 		}
 	}
 
-	photo, differs, failure := s.shoot(ctx, p)
+	photo, differs, _, failure := s.shoot(ctx, p)
 	if failure != nil {
 		return captureResponse{}, failure
 	}
@@ -215,14 +216,16 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 }
 
 // shoot takes a photo with the camera's settings as they are. With p it also
-// returns the settings that differ from p's. p can be nil.
-func (s *Server) shoot(ctx context.Context, p *profile.Profile) (camera.Photo, []difference, *captureFailure) {
+// returns the settings that differ from p's, and whether the camera's values of
+// them can be stored in p, as differences() does. p can be nil.
+func (s *Server) shoot(ctx context.Context, p *profile.Profile) (camera.Photo, []difference, bool, *captureFailure) {
 	var photo camera.Photo
 	var differs []difference
+	var storable bool
 	err := s.do(ctx, func(cam camera.Camera) error {
 		// In the same call as the photo, so that nothing changes a setting in between.
 		if p != nil {
-			differs = differences(cam, *p)
+			differs, storable = differences(cam, *p)
 		}
 		var err error
 		photo, err = cam.TakePhoto()
@@ -230,43 +233,47 @@ func (s *Server) shoot(ctx context.Context, p *profile.Profile) (camera.Photo, [
 	})
 	// The photo never started.
 	if errors.Is(err, context.Canceled) {
-		return camera.Photo{}, nil, failed(http.StatusServiceUnavailable, errors.New("coinbench is stopping"))
+		return camera.Photo{}, nil, false, failed(http.StatusServiceUnavailable, errors.New("coinbench is stopping"))
 	}
 	if err != nil {
-		return camera.Photo{}, nil, failed(errorCode(err), err)
+		return camera.Photo{}, nil, false, failed(errorCode(err), err)
 	}
-	return photo, differs, nil
+	return photo, differs, storable, nil
 }
 
 // differences compares the camera's settings with those that p has. It stops at
 // the first one that can't be read: the rest would nearly always fail too, and
-// each can keep the photo waiting for seconds.
-func differences(cam camera.Camera, p profile.Profile) []difference {
+// each can keep the photo waiting for seconds. It also reports whether the
+// camera's values can be stored in p, by Create's rules: only if every setting
+// was read, and each value that differs is one the camera offers.
+func differences(cam camera.Camera, p profile.Profile) ([]difference, bool) {
 	wanted := map[camera.Setting]string{
 		camera.ISO:      p.ISO,
 		camera.Shutter:  p.Shutter,
 		camera.Aperture: p.Aperture,
 	}
 	var differs []difference
+	storable := true
 	for _, name := range settingNames {
 		want := wanted[name]
 		if want == "" {
 			continue
 		}
-		value, _, err := cam.Setting(name)
+		value, choices, err := cam.Setting(name)
 		if err != nil {
-			return differs
+			return differs, false
 		}
 		if value == want {
 			continue
 		}
+		storable = storable && slices.Contains(choices, value)
 		differs = append(differs, difference{
 			Setting: name,
 			Camera:  value,
 			Profile: want,
 		})
 	}
-	return differs
+	return differs, storable
 }
 
 // addJPEG makes a JPEG from the photo in saved and saves it as base plus ".jpg".
