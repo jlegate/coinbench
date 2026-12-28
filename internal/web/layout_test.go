@@ -253,7 +253,8 @@ func TestLongFileNameFits(t *testing.T) {
 }
 
 // The group "Sampling region" fits in the box beside the picture and in a
-// narrow window, with two fields to a line and the result open.
+// narrow window, with two fields to a line and the result open, with the
+// checkbox and the warning.
 func TestRegionGroupFits(t *testing.T) {
 	t.Parallel()
 	p, _, _ := selectPage(t, stepRight(0.5))
@@ -262,6 +263,12 @@ func TestRegionGroupFits(t *testing.T) {
 	p.nudge("Shutter darker")
 	p.click("measure")
 	p.waitProfileNote("after Measure", measuredNote)
+	p.typeField("region-target", "0.6")
+	// The tallest result: the box ticked beside another target than the photo's green.
+	p.click("save-settings")
+	if got := p.js(`keepTarget.textContent !== ""`); got != "true" {
+		t.Fatalf("the line about the target is empty")
+	}
 	for _, size := range []struct{ width, height int }{
 		{1826, 965},
 		{360, 800},
@@ -269,8 +276,9 @@ func TestRegionGroupFits(t *testing.T) {
 		p.resize(size.width, size.height)
 		wide := p.js(`(() => {
 			const { right } = document.getElementById("controls").getBoundingClientRect();
-			return ["profiles", "set-region", "region-group", "region-hint", "region-fields", "region-x", "region-y", "region-w", "region-h",
-				"measure", "region-values", "save-region", "cancel-region"].filter((id) => {
+			return ["profiles", "region-text", "target-text", "set-region", "region-group", "region-hint", "region-fields", "region-x", "region-y", "region-w", "region-h",
+				"measure", "region-values", "region-target", "use-green", "green-note", "region-jpeg-level", "region-numbers-hint", "target-warning",
+				"save-settings-label", "keep-target", "save-region", "cancel-region"].filter((id) => {
 				const element = document.getElementById(id);
 				if (id === "set-region") {
 					return element.checkVisibility();
@@ -289,8 +297,12 @@ func TestRegionGroupFits(t *testing.T) {
 		if y.Y != x.Y || h.Y != w.Y || w.Y < x.Y+x.Height || y.X <= x.X+x.Width || w.X != x.X {
 			t.Errorf("at %v the fields are at %+v, %+v, %+v and %+v, want Left and Top on one line, Width and Height below them", size, x, y, w, h)
 		}
+		if text, target := p.box("region-text"), p.box("target-text"); target.Y < text.Y+text.Height {
+			t.Errorf("at %v the target's line starts at %v, want it below %v", size, target.Y, text.Y+text.Height)
+		}
 		above := h
-		for _, id := range []string{"measure", "region-values", "save-region", "cancel-region"} {
+		for _, id := range []string{"measure", "region-values", "region-target", "use-green", "green-note", "region-jpeg-level",
+			"region-numbers-hint", "target-warning", "save-settings-label", "save-region", "cancel-region"} {
 			box := p.box(id)
 			if box.Y < above.Y+above.Height {
 				t.Errorf("at %v %s starts at %v, want it below %v", size, id, box.Y, above.Y+above.Height)
