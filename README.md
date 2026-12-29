@@ -85,21 +85,30 @@ page. While the shutter is slower than 1 s, a note below the button says so, and
 is still taken.
 Ctrl-C during a photo or a JPEG lets it finish and saves it first.
 
+For a very bright or dark coin, choose an `Adjustment` in the box "Photo" before
+`Take photo`. It needs a profile, and moves the profile's shutter by up to 3 stops darker or
+brighter, in 1/3 stops, for that photo only: the camera's shutter is back afterwards, and the
+JPEG keeps the change. It goes back to `None` when you type another coin id, so both sides of a
+coin get the same one. The note below the box names it and the shutter, and says when a
+brighter one needed a shutter slower than 1 s. A brighter adjustment needs the profile's saved
+background color: measure the sampling region and save it once first. If it clips the
+background, the JPEG is made with that saved color, and the page warns.
+
 Each photo also gets a JPEG beside the RAW file, with the same name. With
 `None, plain JPEG` chosen under `Profile`, it has the white balance that the camera is set
 to and is about as bright as the camera's own JPEG. With a profile, coinbench corrects the
 color and the brightness from the background, and the page says how far off the exposure
 was. It warns when that is a lot. When the background is too bright to correct, it warns too
-and makes no JPEG, but the RAW file is kept.
+and makes no JPEG, but the RAW file is kept. A brighter adjustment is the exception, as above.
 
 Choosing a profile sets the camera to the profile's ISO, shutter and aperture. You can still
 change them. While one differs from the profile's, a note below `Take photo` says which, and
-the button `Set the profile's settings` puts them back. `Take photo` uses the camera's settings
-as they are, and the page says afterwards what differed.
+the button `Set the profile's settings` puts them back. Without an adjustment, `Take photo`
+uses the camera's settings as they are, and the page says afterwards what differed.
 
 Beside each corrected JPEG, coinbench saves a photo record, `<id>-<side>.json`. It holds a
-copy of the profile, so you can still see what the JPEG was made with after the profile
-changes. A plain JPEG has none.
+copy of the profile and the adjustment, so you can still see what the JPEG was made with after
+the profile changes. A plain JPEG has none.
 
 To make a JPEG again from a saved photo, such as with a profile that was changed, choose the
 photo in the box "Saved photos" and press `Make JPEG`. This works without a camera. A photo

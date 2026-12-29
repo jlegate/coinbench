@@ -828,3 +828,39 @@ func TestProfilesForTheJPEG(t *testing.T) {
 	p.wantJPEGChoices("without a record after the delete", "*Choose a profile\nAs in the photo record (off)\nmacro")
 	p.waitOptions("None, plain JPEG\nmacro")
 }
+
+// A JPEG with the color saved with the profile has a warning in place of the
+// line about the exposure.
+func TestJPEGWithTheSavedColor(t *testing.T) {
+	t.Parallel()
+	ts := savedServer(t, nil)
+	writeFile(t, ts.dir, "1-obverse.dng", string(testPhoto(1, 1, 1).DNG()))
+	saveRecord(t, ts.dir, "1-obverse", record.Record{
+		Profile: adjustProfile(),
+		Adjust:  1,
+	})
+	writeDNG(t, ts.dir, "2-obverse.dng")
+	saveRecord(t, ts.dir, "2-obverse", record.Record{
+		Profile: adjustProfile(),
+		Adjust:  1,
+	})
+	p := openSaved(t, ts)
+	p.pick("saved-photo", "1-obverse.dng")
+	p.pick("jpeg-profile", "/record")
+	// The record is there without its JPEG.
+	p.click("make-jpeg")
+	waitFor(t, "the question", func() bool { return p.jpegQuestion() != "" })
+	p.click("jpeg-replace")
+	// The background is white, not at the level.
+	p.waitSavedNote("with the saved color", fmt.Sprintf("Made 1-obverse.jpg from 1-obverse.dng in %s\n"+
+		"Warning: the adjustment clipped the background. The JPEG has the color that was saved with the profile, and its brightness could not be checked.", ts.dir))
+
+	// Not clipped, the background is measured.
+	p.pick("saved-photo", "2-obverse.dng")
+	p.pick("jpeg-profile", "/record")
+	p.click("make-jpeg")
+	waitFor(t, "the question", func() bool { return p.jpegQuestion() != "" })
+	p.click("jpeg-replace")
+	p.waitSavedNote("not clipped", fmt.Sprintf("Made 2-obverse.jpg from 2-obverse.dng in %s, background at 0.4\n"+
+		"With the profile macro the background was 1.00 stop too dark\nWarning: that is a lot. The profile may not match how this photo was taken.", ts.dir))
+}

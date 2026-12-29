@@ -113,23 +113,73 @@ func TestNotesBelowTakePhoto(t *testing.T) {
 		p.resize(size.width, size.height)
 		empty := p.box("photo").Height
 		p.nudge("Shutter darker")
-		p.js(`slowNote.textContent = "The shutter is slow."`)
+		p.js(`adjustmentNote.textContent = "The adjustment is back."; slowNote.textContent = "The shutter is slow."`)
 		above := p.box("take-photo")
-		for _, id := range []string{"slow-note", "differs-note", "set-profile"} {
+		for _, id := range []string{"adjustment-note", "slow-note", "differs-note", "set-profile"} {
 			box := p.box(id)
 			if box.Y < above.Y+above.Height {
 				t.Errorf("at %v %s starts at %v, want it below %v", size, id, box.Y, above.Y+above.Height)
 			}
-			if left := p.box("slow-note").X; box.X != left {
+			if left := p.box("adjustment-note").X; box.X != left {
 				t.Errorf("at %v %s starts at %v from the left, want %v like the first note", size, id, box.X, left)
 			}
 			above = box
 		}
-		p.js(`slowNote.textContent = ""`)
+		p.js(`adjustmentNote.textContent = ""; slowNote.textContent = ""`)
 		p.nudge("Shutter brighter")
 		if got := p.box("photo").Height; got != empty {
 			t.Errorf("at %v the box is %v high without the notes, want %v as before", size, got, empty)
 		}
+	}
+}
+
+// The adjustment is in the row of the coin id, the sides and "Take photo", and
+// its label stays with it where the row wraps.
+func TestAdjustmentInTheRow(t *testing.T) {
+	t.Parallel()
+	p, _ := profilesPage(t, newPhotoCamera(), adjustProfile())
+	p.chooseProfile("macro")
+	// Only the label and the dropdown, and nothing shown as a block that
+	// would put "Take photo" on a line of its own.
+	got := unquote(t, p.js(`(() => {
+		const group = document.getElementById("side").nextElementSibling;
+		const shown = [group, ...group.children].map((e) => e.tagName + " " + getComputedStyle(e).display);
+		return shown.join() + "|" + group.nextElementSibling.id;
+	})()`))
+	if want := "SPAN inline,LABEL inline,SELECT inline-block|take-photo"; got != want {
+		t.Errorf("between the sides and Take photo the box has %q, want %q", got, want)
+	}
+	for _, size := range []struct{ width, height int }{
+		{1826, 965},
+		{773, 1000},
+		{360, 800},
+	} {
+		p.resize(size.width, size.height)
+		var label box
+		p.jsInto(&label, `(() => {
+			const { x, y, width, height } = adjustment.labels[0].getBoundingClientRect();
+			return { x, y, width, height };
+		})()`)
+		dropdown, photo := p.box("adjustment"), p.box("photo")
+		if middle := label.Y + label.Height/2; middle < dropdown.Y || middle > dropdown.Y+dropdown.Height || label.X+label.Width > dropdown.X {
+			t.Errorf("at %v the label is at %+v, not on the line before the dropdown at %+v", size, label, dropdown)
+		}
+		if label.X < photo.X || dropdown.X+dropdown.Width > photo.X+photo.Width {
+			t.Errorf("at %v the label at %+v and the dropdown at %+v are not inside the box at %+v", size, label, dropdown, photo)
+		}
+	}
+	// With room, Take photo is on the dropdown's line.
+	p.resize(1826, 965)
+	dropdown, take := p.box("adjustment"), p.box("take-photo")
+	if middle := take.Y + take.Height/2; middle < dropdown.Y || middle > dropdown.Y+dropdown.Height {
+		t.Errorf("Take photo is at %+v, not on the line of the dropdown at %+v", take, dropdown)
+	}
+
+	// While it is empty, the status line takes no room.
+	shown := p.box("photo").Height
+	p.js(`adjustmentNote.style.display = "none"`)
+	if without := p.box("photo").Height; shown != without {
+		t.Errorf("the box is %v high with the empty status line, want %v as without it", shown, without)
 	}
 }
 

@@ -132,8 +132,10 @@ These affect the design:
   asks for 5x, every time.
 - coinbench steps the shutter through the list the camera reports, and doesn't
   calculate speeds. The list uses rounded names such as `10.3` and `0.3`. coinbench reads
-  the names as times only to rank them, to tell which are slower than 1 s, and for the
-  fake's photo. What it sends is always the camera's own name.
+  the names as times only to rank them, to tell which are slower than 1 s, to find the one
+  nearest to an adjusted shutter, and for the fake's photo. The rounding is at most 1/6 stop
+  off true thirds, so an adjustment in thirds lands on the shutter that many places away.
+  What it sends is always the camera's own name.
 - With the lens on AF and libgphoto2 2.5.27, a photo takes about twice as long, 3.6 s
   against 1.9 s. By its source libgphoto2 then waits up to 2 s for a focus result. In two
   tries the focus didn't move. The camera reports its focus mode as `Manual` on MF and as
@@ -535,38 +537,64 @@ error = log2(target * 2^adjust / measured.g)
 gain  = (jpegLevel / target) * 2^error
 ```
 
-The gain brightens the RAW data to the JPEG level, and corrects the small error that
-the shutter steps leave. coinbench turns off LibRaw's automatic brightness, since it
-would treat each photo differently. The page shows `error` and warns when it's large,
-because that usually means something moved. Large is more than 0.1 stop beyond the profile's
-tolerance, since photos vary a little and a calibration can end right at the tolerance.
+The gain brightens the RAW data to the JPEG level, and corrects the small error that the
+shutter steps leave. The error is counted from the target moved by the adjustment, so the JPEG
+keeps an adjustment and doesn't correct it away. coinbench turns off LibRaw's automatic
+brightness, since it would treat each photo differently. The page shows `error` and warns when
+it's large, because that usually means something moved. Large is more than 0.1 stop beyond the
+profile's tolerance, since photos vary a little and a calibration can end right at the
+tolerance.
 
 ### Very bright or dark coins
 
 A shiny coin can clip even when the background is right, and nothing can fix that later.
-Use the per-coin adjustment for these. It changes the shutter by up to 3 stops either
-way, in 1/3 stops, and the correction above keeps the change. It resets to 0 when the
-coin id changes, so both sides of a coin match.
+Use the per-coin adjustment for these, `Adjustment` in the box "Photo". It moves the profile's
+shutter by up to 3 stops either way, in 1/3 stops, and the correction above keeps the change.
+It moves the shutter for the photo only: coinbench sets it, takes the photo and puts the
+camera's shutter back, in one go. Live view doesn't show the adjustment, so judge it from the
+JPEG. The adjustment is counted from the profile's shutter, not from the one the camera has,
+since the target belongs to the profile. It goes back to `None` when the coin id changes, so
+both sides of a coin match.
+
+coinbench uses the camera's shutter that is nearest to the profile's moved by the adjustment.
+On a camera with half stops, 1/3 and 2/3 stop land on the same half stop, and the correction
+makes up the rest. The photo record holds the adjustment that was asked for. An adjustment
+that needs a shutter slower than 1 s is taken. When a brighter one needs it, the note below the
+box says so, such as `the adjustment needed a 2 s shutter`. That is not the note for a slow
+shutter on the camera, which means too little light: an adjustment is slow on purpose.
 
 The background gets lighter or darker with it, but its color doesn't change. With
 `jpegLevel` at 0.80, the background in the JPEG is (out of 255):
 
 | Adjustment | Background |
 |---|---|
-| 0 | 232 |
+| 0 | 231 |
 | -1 stop | 170 |
 | -2 stops | 124 |
 | -3 stops | 89 |
 
-If the adjustment clips the background, coinbench can't measure that photo. A white
-background leaves room for about 1 stop brighter. For now a photo with a clipped background
-gets no JPEG, only a warning, and the RAW file is kept. The plan for a photo past that 1 stop
-is that coinbench:
+If a brighter adjustment clips the background, coinbench can't measure that photo. A white
+background leaves room for about 1 stop brighter. Then coinbench:
 
-- uses the saved color for the white balance: `red = tint.r / reference.r` and
-  `blue = tint.b / reference.b`
+- uses the color saved with the profile, `reference`, for the white balance:
+  `red = tint.r / reference.r` and `blue = tint.b / reference.b`
 - assumes `error` is 0
-- shows a warning
+- warns that the JPEG has the saved color and that its brightness could not be checked
+
+The clipped background comes out white, and the saved color sets the white balance of the
+coin. That color is right only while the light's color is what it was when it was saved, so
+measure and save the sampling region again after the light changes. A clipped background with
+no adjustment or a darker one gets no JPEG, only a warning, and the RAW file is kept: nothing
+asked for a brighter photo, so the light or the setup is wrong.
+
+These are refused before the photo, with the reason:
+
+- a brighter adjustment with a profile that has no saved color yet. Measure the sampling
+  region and save it once for that profile
+- an adjustment with a profile whose shutter is missing or not a time, such as bulb
+- an adjustment while the camera's shutter is not one of its choices, such as bulb, since
+  coinbench could not put it back. Choose a shutter, or set the adjustment to `None`
+- an adjustment that needs a shutter past either end of the camera's list
 
 ### Checking highlights
 
@@ -593,7 +621,10 @@ When you press capture, coinbench:
    the photo isn't there yet. That is any file named `<id>-<side>` plus one ending, such as
    `123-obverse.cr2` or `123-obverse.jpg`. It reports any problem before it takes the photo.
 2. With a profile, reads which of the camera's ISO, shutter and aperture differ from the
-   profile's. It changes none of them. Then it takes the photo and downloads the RAW file.
+   profile's. Without an adjustment it changes none of them. With one it first sets the
+   adjusted shutter, so the shutter never differs. Then it takes the photo and downloads the
+   RAW file. After an adjusted photo it puts the shutter back to what the camera had, also
+   when the photo failed. If that fails, the photo is still saved and the page says why.
 3. Saves the RAW file.
 4. Measures the sampling region, then corrects and renders the photo.
 5. Saves the JPEG next to the RAW file, and with a profile the photo record too.
@@ -643,10 +674,11 @@ photo:
 
 The real record has every profile field. It's a copy, so calibrating or editing the profile
 later doesn't change old photos. Its `iso`, `aperture` and `shutter` are the profile's too.
-The photo's own can differ, and are in the RAW file. The adjustment is 0 until the page has
-a control for it. Without the adjustment, coinbench would treat a photo that was made darker
-on purpose as a mistake and correct it. A JPEG made later keeps the adjustment in the record,
-whichever profile it is made with.
+The photo's own can differ, and are in the RAW file. Without the adjustment, coinbench would
+treat a photo that was made darker on purpose as a mistake and correct it. A JPEG made later
+keeps the adjustment in the record, whichever profile it is made with. A photo with a brighter
+adjustment and a clipped background gets the saved color of the profile it is made with, as
+under "Very bright or dark coins", and no JPEG if that profile has none.
 
 To make a JPEG, choose the photo in the box "Saved photos" on the page, keep
 `As in the photo record` or choose a saved profile, and press `Make JPEG`. If there's no
@@ -763,9 +795,10 @@ kept. The file is as before after each of these. It needs no camera and runs dur
 photo.
 
 `POST /api/captures` takes
-`{"id": "123", "side": "obverse", "profile": "20mm tube, infinity", "replace": false}`, where
-`profile` and `replace` can be left out. It answers when the JPEG is saved too, or has
-failed, with 201 and
+`{"id": "123", "side": "obverse", "profile": "20mm tube, infinity", "adjust": -1, "replace": false}`,
+where `profile`, `adjust` and `replace` can be left out. `adjust` is the per-coin adjustment in
+stops, any number from -3 to 3, over 0 for brighter. Another number than 0 needs a profile.
+It answers when the JPEG is saved too, or has failed, with 201 and
 `{"file": "123-obverse.cr2", "folder": "/home/me/photos", "jpeg": "123-obverse.jpg"}`, and
 `"af": true` when the lens was on AF. With a profile the answer also has:
 
@@ -778,22 +811,31 @@ failed, with 201 and
 - `exposureError`, in stops, over 0 when the photo is too dark. It's left out when the
   background could not be measured
 - `"large": true` when that error is large
-- `"clipped": true` when the sampling region is clipped
+- `"clipped": true` when the sampling region is clipped. With `jpeg` too, the JPEG was made
+  with the saved color, and there is no `exposureError`
+- `adjust`, the adjustment, left out at 0
+- `shutter`, the shutter that an adjusted photo was taken at, and `"slow": true` when a
+  brighter adjustment needed one slower than 1 s
+- `shutterError`, why the shutter is not back at what it was after an adjusted photo
 
 Without a profile it has `whiteBalance`: `camera`, or `none` when the RAW file has none that
 can be used. If there is no JPEG, the answer is still 201, since the photo is saved, without
 `jpeg` and with the reason in `jpegError`. If there is a corrected JPEG but its photo record
 could not be saved, the reason is in `recordError`.
 
-It checks everything it can before the photo. A bad id or side is 400, and so is a profile
-that doesn't exist, is broken, or has no target or sampling region yet. A profile's file
-that can't be read is 500. Another capture that runs is 409 at once, with
-`"running": "capture"` in the answer. No camera, or a camera that stays busy for 3 s or
-isn't ready, is 503. A folder that can't be made or written is 500. A photo that is there already is 409
-with `"exists": "123-obverse.cr2"` in the answer, and `replace` replaces it. The mode dial
-off M is 409. If the photo fails it's 500 with the driver's reason, and if it was taken but
-not saved, 500 with `the photo was taken but not saved as` and the reason. A photo that has
-started is saved even when the browser leaves. A capture that waits for its turn while
+It checks everything it can before the photo. A bad id or side is 400, and so is a profile that
+doesn't exist, is broken, or has no target or sampling region yet. So is an adjustment outside
+-3 to 3, one without a profile, one with a profile whose shutter is missing or not a time, a
+brighter one with a profile without a saved color, and one that needs a shutter past either end
+of the camera's list. All of these but the last come before the question about a photo that is
+there already. An adjustment while the camera's shutter is not one of its choices, such as
+bulb, is 409. A profile's file that can't be read is 500. Another capture that runs is 409 at
+once, with `"running": "capture"` in the answer. No camera, or a camera that stays busy for 3 s
+or isn't ready, is 503. A folder that can't be made or written is 500. A photo that is there
+already is 409 with `"exists": "123-obverse.cr2"` in the answer, and `replace` replaces it. The
+mode dial off M is 409. If the photo fails it's 500 with the driver's reason, and if it was
+taken but not saved, 500 with `the photo was taken but not saved as` and the reason. A photo
+that has started is saved even when the browser leaves. A capture that waits for its turn while
 coinbench stops is 503 and never taken.
 
 A saved photo is a regular file in the output folder named `<id>-obverse` or
@@ -824,7 +866,8 @@ only `file` is needed. It makes the photo's JPEG and photo record, and needs no 
 
 It answers 201 with
 `{"file": "123-obverse.cr2", "jpeg": "123-obverse.jpg", "folder": "/home/me/photos", "profile": "side", "jpegLevel": 0.5, "exposureError": 0.1}`,
-`"large": true` when the error is large, and the reason in `recordError` when the JPEG was
+`"large": true` when the error is large, `"clipped": true` when the JPEG was made with the
+saved color, with an `exposureError` of 0, and the reason in `recordError` when the JPEG was
 saved but its record wasn't.
 
 A bad request, file name, profile or `jpegLevel` is 400, and so is a photo without a record
@@ -1037,18 +1080,30 @@ Some of these buttons move the focus to another one. So a held Enter presses a b
 box, in "Saved photos", or `Take photo`, only once, and can't go on to make or delete a
 profile, take a photo or answer a question about a JPEG.
 
-The box "Photo", below that, has the coin id, obverse or reverse, and `Take photo`. Enter in
-the id field takes the photo too. The photo is taken with the camera's settings as they are,
-also when they differ from the profile's. The id, the side and the profile stay as they are
-after a photo.
+The box "Photo", below that, has the coin id, obverse or reverse, `Adjustment` and
+`Take photo`. Enter in the id field takes the photo too. Without an adjustment the photo is
+taken with the camera's settings as they are, also when they differ from the profile's. With
+one, it is taken at the profile's shutter moved by the adjustment, and the camera's shutter is
+back afterwards. The id, the side, the adjustment and the profile stay as they are after a
+photo.
 
-Below the box a note says what became of the photo: the files and the folder, or the
-server's reason. With a profile it also names it, says which settings the photo had other than
-the profile's, and how far the background was from the target. It warns, each time on a line
-of its own, when that is large, when the sampling region is clipped, when the lens was on AF,
-and when the white balance could not be read. If there is no JPEG for another reason, it gives
-that too. The note stays when the box hides, such as when coinbench stops during a photo. If
-coinbench stops answering, the note says that the photo may still have been saved.
+`Adjustment` goes from `3 stops darker` to `3 stops brighter` in 1/3 stops, with `None` in the
+middle, and starts at `None`. It is disabled at `None` while `None, plain JPEG` is the profile,
+since there is no shutter to adjust from. Typing another coin id puts it back at `None`, and so
+does choosing `None, plain JPEG` or deleting the profile. Each time a line below `Take photo`
+says so. A space around the id, the other side, a photo and another profile leave it as it is.
+The question about replacing a photo names the adjustment.
+
+Below the box a note says what became of the photo: the files and the folder, or the server's
+reason. With a profile it also names it, the adjustment and the shutter that the photo was
+taken at, which settings the photo had other than the profile's, and how far the background was
+from the target. It warns, each time on a line of its own, when that is large, when the
+sampling region is clipped, when the JPEG has the saved color in place of a measured one, when
+a brighter adjustment needed a shutter slower than 1 s, when the shutter could not be put back,
+when the lens was on AF, and when the white balance could not be read. If there is no JPEG for
+another reason, it gives that too. The note stays when the box hides, such as when coinbench
+stops during a photo. If coinbench stops answering, the note says that the photo may still have
+been saved.
 
 While a photo is taken, on every open page, the exposure controls, the magnification buttons, a
 click on the picture, `Create`, `Take photo`, `Set the profile's settings` and `Measure` are
@@ -1056,8 +1111,9 @@ disabled. A measurement counts as a photo here, so other pages say `A photo is b
 during it. A page knows of its own photo from its request, and of another page's from `running`
 in the status. Another page's photo shows as `A photo is being taken`, and a press during it as
 `Not saved: a photo is being taken`. A question about replacing a photo stays open, its buttons
-disabled until the other photo is done, and a change of the id, the side or the profile closes
-it. The photo lasts until its JPEG is saved. The coin id, the side and the profile stay usable.
+disabled until the other photo is done, and a change of the id, the side, the adjustment or the
+profile closes it. The photo lasts until its JPEG is saved. The coin id, the side, the
+adjustment and the profile stay usable.
 A change of the exposure that hasn't been sent yet when `Take photo` is pressed is sent first,
 and the page waits for every change on its way. If the camera refuses one, no photo is taken.
 While the shutter's dropdown shows a value that the server lists in `slow`, a note below `Take
@@ -1106,9 +1162,11 @@ do deleting a profile and coinbench stopping.
 
 The note below the box says `Making the JPEG` until the answer, so the same answer twice is
 read out twice. Then it names the JPEG, the photo, the folder and the background's level, how
-far the photo's background was from the profile's target, and warns when that is a lot. It
-gives the server's reason when nothing was made. After this page's JPEG the focus goes back to
-the control that had it, or to `Make JPEG` if that control has gone, such as `Replace it`.
+far the photo's background was from the profile's target, and warns when that is a lot. For a
+JPEG with the saved color it gives no level or distance, and warns as the note for a photo
+does. It gives the server's reason when nothing was made. After this page's JPEG the focus goes
+back to the control that had it, or to `Make JPEG` if that control has gone, such as
+`Replace it`.
 
 The page reads the list of saved photos whenever the box shows, also when coinbench comes back,
 after each of its photos that saved a file, and after each `Make JPEG`. It keeps the chosen photo and profile while they are

@@ -233,16 +233,23 @@ h1 {
   margin: 0.5rem 0 0;
 }
 
+/* The label stays with its dropdown where the row wraps. */
+#adjustment-group {
+  white-space: nowrap;
+}
+
 #take-photo {
   margin-left: 1rem;
 }
 
 /* Each on a line of its own, and without a gap while it is empty. */
+#adjustment-note,
 #slow-note,
 #differs-note {
   display: block;
 }
 
+#adjustment-note:not(:empty),
 #slow-note:not(:empty),
 #differs-note:not(:empty),
 #set-profile {

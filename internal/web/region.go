@@ -138,11 +138,11 @@ func (s *Server) measurePhoto(ctx context.Context, p profile.Profile, region pro
 		return measureResponse{}, busy(running)
 	}
 	defer s.end()
-	photo, differs, storable, failure := s.shoot(ctx, &p)
+	taken, failure := s.shoot(ctx, &p, 0)
 	if failure != nil {
 		return measureResponse{}, failure
 	}
-	image, err := raw.Decode(photo.Data)
+	image, err := raw.Decode(taken.photo.Data)
 	if err != nil {
 		return measureResponse{}, failed(http.StatusInternalServerError, fmt.Errorf("the photo can't be read as a RAW file: %w", err))
 	}
@@ -150,8 +150,8 @@ func (s *Server) measurePhoto(ctx context.Context, p profile.Profile, region pro
 
 	answer := measureResponse{
 		Region:  region,
-		AF:      photo.AF,
-		Differs: differs,
+		AF:      taken.photo.AF,
+		Differs: taken.differs,
 	}
 	var refused error
 	answer.colors, answer.Uneven, refused = inspect(image, region)
@@ -175,8 +175,8 @@ func (s *Server) measurePhoto(ctx context.Context, p profile.Profile, region pro
 		R: round4(answer.Red / answer.Green),
 		B: round4(answer.Blue / answer.Green),
 	}
-	if storable && len(differs) > 0 {
-		kept.settings = differs
+	if taken.storable && len(taken.differs) > 0 {
+		kept.settings = taken.differs
 		answer.CanSaveSettings = true
 	}
 	answer.Target, answer.JPEGLevel, answer.FromPhoto = startNumbers(p, answer.CarryOver, answer.Green)

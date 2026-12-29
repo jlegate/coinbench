@@ -171,6 +171,9 @@ type jpegResponse struct {
 	JPEGLevel     float64 `json:"jpegLevel"`
 	ExposureError float64 `json:"exposureError"`
 	Large         bool    `json:"large,omitempty"`
+	// Clipped is whether the sampling region was, so the JPEG has the white
+	// balance saved with the profile, and the exposure error is taken as 0.
+	Clipped bool `json:"clipped,omitempty"`
 	// RecordError is why the JPEG has no photo record.
 	RecordError string `json:"recordError,omitempty"`
 }
@@ -306,6 +309,7 @@ func (s *Server) jpegFromPhoto(req jpegRequest, base string) (jpegResponse, *cap
 		JPEGLevel:     p.JPEGLevel,
 		ExposureError: stops,
 		Large:         math.Abs(stops) > p.Tolerance+largeMargin,
+		Clipped:       made.correction.FromReference,
 	}
 	err = record.Save(s.out, base, record.Record{Profile: p, Adjust: adjust}, true)
 	if err != nil {
