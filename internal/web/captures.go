@@ -37,12 +37,19 @@ const (
 	largeMargin = 0.1
 )
 
+// errNotAChoice is why a photo with an adjustment is refused: the shutter
+// could not be put back after it.
+var errNotAChoice = errors.New("the camera's shutter is not one of its choices")
+
 type captureRequest struct {
 	ID      string      `json:"id"`
 	Side    output.Side `json:"side"`
 	Replace bool        `json:"replace"`
 	// Profile is what the JPEG is corrected with. Without it, the JPEG is plain.
 	Profile string `json:"profile"`
+	// Adjust moves the profile's shutter for this photo, in stops, over 0 for
+	// brighter. The JPEG keeps the change.
+	Adjust float64 `json:"adjust"`
 }
 
 // captureResponse is the answer once the RAW file is saved, with or without a
@@ -52,6 +59,16 @@ type captureResponse struct {
 	Folder  string `json:"folder"`
 	AF      bool   `json:"af,omitempty"`
 	Profile string `json:"profile,omitempty"`
+	// Adjust is the request's, in stops.
+	Adjust float64 `json:"adjust,omitempty"`
+	// Shutter is what a photo with an adjustment was taken at.
+	Shutter string `json:"shutter,omitempty"`
+	// Slow is whether a brighter adjustment needed a Shutter slower than
+	// camera.SlowestShutter.
+	Slow bool `json:"slow,omitempty"`
+	// ShutterError is why the shutter is not back at what it was before a
+	// photo with an adjustment.
+	ShutterError string `json:"shutterError,omitempty"`
 	// Differs is the settings that the photo had and the profile has otherwise.
 	Differs []difference `json:"differs,omitempty"`
 	JPEG    string       `json:"jpeg,omitempty"`
@@ -61,7 +78,8 @@ type captureResponse struct {
 	// that 0 is sent.
 	ExposureError *float64 `json:"exposureError,omitempty"`
 	Large         bool     `json:"large,omitempty"`
-	// Clipped is whether the sampling region was, so there is no JPEG.
+	// Clipped is whether the sampling region was. Then the JPEG, if there is
+	// one, has the white balance saved with the profile.
 	Clipped bool `json:"clipped,omitempty"`
 	// JPEGError is why there is no JPEG.
 	JPEGError string `json:"jpegError,omitempty"`
@@ -149,9 +167,14 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 		}
 		p = &loaded
 	}
+	// Before takePhoto() asks about a photo that is there already.
+	if err := adjustable(req.Adjust, p); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	// Answered after takePhoto() has freed the slot, so that the next
 	// capture and status after the answer find it free.
-	saved, failure := s.takePhoto(r.Context(), base, req.Replace, p)
+	saved, failure := s.takePhoto(r.Context(), base, req.Replace, p, req.Adjust)
 	if failure != nil {
 		writeJSON(w, failure.code, failure)
 		return
@@ -159,10 +182,32 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, saved)
 }
 
+// adjustable reports why a photo can't be taken with p and adjust, or nil. It
+// needs no camera. p can be nil.
+func adjustable(adjust float64, p *profile.Profile) error {
+	if err := calibrate.CheckAdjust(adjust); err != nil {
+		return err
+	}
+	if adjust == 0 {
+		return nil
+	}
+	if p == nil {
+		return errors.New("an adjustment needs a profile")
+	}
+	if _, err := camera.ShutterSeconds(p.Shutter); err != nil {
+		return fmt.Errorf("the profile %s has no shutter to adjust from", p.Name)
+	}
+	if adjust > 0 && p.Reference == (profile.RB{}) {
+		return errors.New("a brighter adjustment needs the profile's saved background color. Measure the sampling region and save it first")
+	}
+	return nil
+}
+
 // takePhoto takes the job slot, takes the photo and saves it as base plus
 // the photo's extension, with a JPEG beside it and, with p, a photo record. Once
-// the photo has started, it is saved even if ctx ends. p can be nil.
-func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *profile.Profile) (captureResponse, *captureFailure) {
+// the photo has started, it is saved even if ctx ends. p can be nil, and then
+// adjust is 0.
+func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *profile.Profile, adjust float64) (captureResponse, *captureFailure) {
 	running, ok := s.begin(captureJob)
 	if !ok {
 		return captureResponse{}, busy(running)
@@ -186,10 +231,11 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 		}
 	}
 
-	photo, differs, _, failure := s.shoot(ctx, p)
+	taken, failure := s.shoot(ctx, p, adjust)
 	if failure != nil {
 		return captureResponse{}, failure
 	}
+	photo := taken.photo
 
 	// A camera may name its file without an extension.
 	ext := photo.Ext
@@ -209,36 +255,100 @@ func (s *Server) takePhoto(ctx context.Context, base string, replace bool, p *pr
 		File:    name,
 		Folder:  s.out,
 		AF:      photo.AF,
-		Differs: differs,
+		Adjust:  adjust,
+		Shutter: taken.shutter,
+		Differs: taken.differs,
 	}
-	s.addJPEG(&saved, base, photo.Data, replace, p)
+	if taken.shutterErr != nil {
+		saved.ShutterError = taken.shutterErr.Error()
+	}
+	if seconds, err := camera.ShutterSeconds(taken.shutter); err == nil {
+		// Only a brighter adjustment makes the shutter slower than the profile's.
+		saved.Slow = adjust > 0 && seconds > camera.SlowestShutter
+	}
+	s.addJPEG(&saved, base, photo.Data, replace, p, adjust)
 	return saved, nil
 }
 
-// shoot takes a photo with the camera's settings as they are. With p it also
-// returns the settings that differ from p's, and whether the camera's values of
-// them can be stored in p, as differences() does. p can be nil.
-func (s *Server) shoot(ctx context.Context, p *profile.Profile) (camera.Photo, []difference, bool, *captureFailure) {
-	var photo camera.Photo
-	var differs []difference
-	var storable bool
+// shot is a photo that shoot() took, and what it found out on the way.
+type shot struct {
+	photo camera.Photo
+	// differs is the settings that differ from the profile's, and storable
+	// whether the camera's values of them can be stored in it, as
+	// differences() says.
+	differs  []difference
+	storable bool
+	// shutter is what a photo with an adjustment was taken at.
+	shutter string
+	// shutterErr is why the shutter is not back at what it was.
+	shutterErr error
+}
+
+// shoot takes a photo. With an adjustment of 0 it takes it with the camera's
+// settings as they are, and with another one as shootAdjusted() does. p can
+// be nil, and then adjust is 0.
+func (s *Server) shoot(ctx context.Context, p *profile.Profile, adjust float64) (shot, *captureFailure) {
+	var taken shot
 	err := s.do(ctx, func(cam camera.Camera) error {
 		// In the same call as the photo, so that nothing changes a setting in between.
+		if adjust != 0 {
+			var err error
+			taken, err = shootAdjusted(cam, *p, adjust)
+			return err
+		}
 		if p != nil {
-			differs, storable = differences(cam, *p)
+			taken.differs, taken.storable = differences(cam, *p)
 		}
 		var err error
-		photo, err = cam.TakePhoto()
+		taken.photo, err = cam.TakePhoto()
 		return err
 	})
 	// The photo never started.
 	if errors.Is(err, context.Canceled) {
-		return camera.Photo{}, nil, false, failed(http.StatusServiceUnavailable, errors.New("coinbench is stopping"))
+		return shot{}, failed(http.StatusServiceUnavailable, errors.New("coinbench is stopping"))
 	}
 	if err != nil {
-		return camera.Photo{}, nil, false, failed(errorCode(err), err)
+		return shot{}, failed(errorCode(err), err)
 	}
-	return photo, differs, storable, nil
+	return taken, nil
+}
+
+// shootAdjusted takes a photo at p's shutter moved by adjust stops, and then
+// puts the camera's shutter back to what it was, also when the photo failed.
+// The other settings are as they are.
+func shootAdjusted(cam camera.Camera, p profile.Profile, adjust float64) (shot, error) {
+	was, choices, err := cam.Setting(camera.Shutter)
+	if err != nil {
+		return shot{}, err
+	}
+	// SetSetting() would not take it back.
+	if !slices.Contains(choices, was) {
+		return shot{}, fmt.Errorf("%w: it is on %q. Choose a shutter on the page, or set the adjustment to None", errNotAChoice, was)
+	}
+	shutter, err := calibrate.AdjustedShutter(p.Shutter, choices, adjust)
+	if err != nil {
+		return shot{}, err
+	}
+	if shutter != was {
+		if err := cam.SetSetting(camera.Shutter, shutter); err != nil {
+			return shot{}, err
+		}
+	}
+	p.Shutter = shutter
+	taken := shot{shutter: shutter}
+	taken.differs, taken.storable = differences(cam, p)
+	taken.photo, err = cam.TakePhoto()
+	if shutter == was {
+		return taken, err
+	}
+	back := cam.SetSetting(camera.Shutter, was)
+	if back != nil && err != nil {
+		return shot{}, fmt.Errorf("%w, and the shutter could not be put back to %s: %v", err, was, back)
+	}
+	if back != nil {
+		taken.shutterErr = fmt.Errorf("the shutter could not be put back to %s: %w", was, back)
+	}
+	return taken, err
 }
 
 // differences compares the camera's settings with those that p has. It stops at
@@ -279,7 +389,7 @@ func differences(cam camera.Camera, p profile.Profile) ([]difference, bool) {
 // addJPEG makes a JPEG from the photo in saved and saves it as base plus ".jpg".
 // With a profile it saves a photo record too. It adds how that went to saved.
 // The photo is safe by then, so nothing here fails the capture.
-func (s *Server) addJPEG(saved *captureResponse, base string, photo []byte, replace bool, p *profile.Profile) {
+func (s *Server) addJPEG(saved *captureResponse, base string, photo []byte, replace bool, p *profile.Profile, adjust float64) {
 	if p != nil {
 		saved.Profile = p.Name
 	}
@@ -309,9 +419,10 @@ func (s *Server) addJPEG(saved *captureResponse, base string, photo []byte, repl
 		return
 	}
 
-	made, err := makeJPEG(photo, p, 0)
-	if made.correction != nil {
-		stops := made.correction.Error
+	made, err := makeJPEG(photo, p, adjust)
+	// Without a measured background, the exposure is not known.
+	if c := made.correction; c != nil && !c.FromReference {
+		stops := c.Error
 		saved.ExposureError = &stops
 		saved.Large = math.Abs(stops) > p.Tolerance+largeMargin
 	}
@@ -331,11 +442,13 @@ func (s *Server) addJPEG(saved *captureResponse, base string, photo []byte, repl
 	}
 	saved.JPEG = name
 	saved.WhiteBalance = made.whiteBalance
+	// Only once the JPEG is saved: clipped without one says that is why there is none.
+	saved.Clipped = made.correction != nil && made.correction.FromReference
 	if p == nil {
 		return
 	}
 
-	err = record.Save(s.out, base, record.Record{Profile: *p}, replace)
+	err = record.Save(s.out, base, record.Record{Profile: *p, Adjust: adjust}, replace)
 	if errors.Is(err, fs.ErrExist) {
 		saved.RecordError = "there already is a " + recordName
 		return

@@ -128,7 +128,34 @@
           <label><input type="radio" name="side" value="obverse" checked> Obverse</label>
           <label><input type="radio" name="side" value="reverse"> Reverse</label>
         </fieldset>
+        <!-- Moves the profile's shutter for the photo, in stops. A profile enables it. -->
+        <span id="adjustment-group">
+          <label for="adjustment">Adjustment</label>
+          <select id="adjustment" autocomplete="off" disabled aria-describedby="adjustment-note">
+            <option value="-3.0000">3 stops darker</option>
+            <option value="-2.6667">2 2/3 stops darker</option>
+            <option value="-2.3333">2 1/3 stops darker</option>
+            <option value="-2.0000">2 stops darker</option>
+            <option value="-1.6667">1 2/3 stops darker</option>
+            <option value="-1.3333">1 1/3 stops darker</option>
+            <option value="-1.0000">1 stop darker</option>
+            <option value="-0.6667">2/3 stop darker</option>
+            <option value="-0.3333">1/3 stop darker</option>
+            <option value="0.0000" selected>None</option>
+            <option value="0.3333">1/3 stop brighter</option>
+            <option value="0.6667">2/3 stop brighter</option>
+            <option value="1.0000">1 stop brighter</option>
+            <option value="1.3333">1 1/3 stops brighter</option>
+            <option value="1.6667">1 2/3 stops brighter</option>
+            <option value="2.0000">2 stops brighter</option>
+            <option value="2.3333">2 1/3 stops brighter</option>
+            <option value="2.6667">2 2/3 stops brighter</option>
+            <option value="3.0000">3 stops brighter</option>
+          </select>
+        </span>
         <button id="take-photo" aria-describedby="slow-note differs-note">Take photo</button>
+        <!-- Says why the adjustment went back to None. -->
+        <span id="adjustment-note" role="status"></span>
         <span id="slow-note" role="status"></span>
         <!-- Says which settings differ from the chosen profile's. -->
         <span id="differs-note" role="status"></span>

@@ -55,6 +55,8 @@ const keepRegionButton = document.getElementById("keep-region");
 const newName = document.getElementById("new-name");
 const createButton = document.getElementById("create");
 const takeButton = document.getElementById("take-photo");
+const adjustment = document.getElementById("adjustment");
+const adjustmentNote = document.getElementById("adjustment-note");
 const slowNote = document.getElementById("slow-note");
 const differsNote = document.getElementById("differs-note");
 const setButton = document.getElementById("set-profile");
@@ -120,6 +122,11 @@ let focused = null;
 let fallback = takeButton;
 // The capture that the question asks about.
 let asked;
+// The adjustment's value for None.
+const noAdjustment = "0.0000";
+// The coin id without the spaces around it, so that another one can reset the
+// adjustment.
+let adjustedID = "";
 // What the last list said about each profile, by its name.
 let profiles = new Map();
 // Whether the dropdown has the names from the first list.
@@ -508,7 +515,10 @@ async function takePhoto(request) {
   showNote(photoNote, ...lines);
   if (body?.exists) {
     asked = request;
-    const jpeg = request.profile ? `a JPEG with the profile ${request.profile}` : "a plain JPEG";
+    let jpeg = request.profile ? `a JPEG with the profile ${request.profile}` : "a plain JPEG";
+    if (request.adjust) {
+      jpeg += `, ${adjustmentWords(request.adjust)}`;
+    }
     questionText.textContent = `${body.exists} is already there. Replace it with a new photo and ${jpeg}?`;
     question.hidden = false;
     document.getElementById("keep").focus();
@@ -539,8 +549,17 @@ async function capture(request) {
 
 // savedLines returns the note's lines for a photo that was saved, with or
 // without a JPEG.
-function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpegError, recordError, whiteBalance, profile, differs = [] }) {
+function savedLines({ file, jpeg, folder, af, adjust, shutter, slow, shutterError, exposureError, large, clipped, jpegError, recordError, whiteBalance, profile, differs = [] }) {
   const lines = [`Saved ${jpeg ? `${file} and ${jpeg}` : file} in ${folder}`];
+  if (adjust) {
+    lines.push(`Adjustment: ${adjustmentWords(adjust)}, taken with shutter ${shutter}.`);
+  }
+  if (slow) {
+    lines.push(`Warning: the adjustment needed a ${shutter} s shutter.`);
+  }
+  if (shutterError) {
+    lines.push(`Warning: ${shutterError}`);
+  }
   lines.push(...differs.map((differ) => takenWith(profile, differ)));
   if (af) {
     lines.push(afWarning);
@@ -552,7 +571,9 @@ function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpe
     // With another setting the reason is on a line above.
     lines.push(differs.length > 0 ? "Warning: that is a lot." : "Warning: that is a lot. The light or the camera may have moved.");
   }
-  if (clipped) {
+  if (clipped && jpeg) {
+    lines.push(fromReference);
+  } else if (clipped) {
     lines.push("Warning: no JPEG. The sampling region is clipped, so the photo is too bright to correct.");
   } else if (jpegError) {
     lines.push(`No JPEG: ${jpegError}`);
@@ -567,6 +588,16 @@ function savedLines({ file, jpeg, folder, af, exposureError, large, clipped, jpe
 }
 
 const afWarning = "Warning: the lens is on AF, so the camera may have refocused. Set it to MF.";
+
+// In place of the line about the exposure, for a JPEG with the profile's saved color.
+const fromReference =
+  "Warning: the adjustment clipped the background. The JPEG has the color that was saved with the profile, and its brightness could not be checked.";
+
+// adjustmentWords returns the words of the adjustment's choice for stops, which
+// the page sent.
+function adjustmentWords(stops) {
+  return Array.from(adjustment.options).find((option) => Number(option.value) === stops).text;
+}
 
 // takenWith says that a photo had another setting than the profile.
 function takenWith(profile, { setting, camera: had, profile: wanted }) {
@@ -702,8 +733,11 @@ async function sendJPEG(request) {
     if (!response.ok) {
       return { lines: body.exists ? [] : [`Not made: ${body.error}`], body };
     }
-    const { file, jpeg, folder, profile, jpegLevel, exposureError, large, recordError } = body;
-    const made = [`Made ${jpeg} from ${file} in ${folder}, background at ${jpegLevel}`, exposureLine(profile, exposureError)];
+    const { file, jpeg, folder, profile, jpegLevel, exposureError, large, clipped, recordError } = body;
+    // With the saved color the background is white, not at the level.
+    const made = clipped
+      ? [`Made ${jpeg} from ${file} in ${folder}`, fromReference]
+      : [`Made ${jpeg} from ${file} in ${folder}, background at ${jpegLevel}`, exposureLine(profile, exposureError)];
     if (large) {
       made.push("Warning: that is a lot. The profile may not match how this photo was taken.");
     }
@@ -860,6 +894,12 @@ function profileChanged() {
   deleteQuestion.hidden = true;
   deleteButton.disabled = profile.value === "";
   regionButton.disabled = profile.value === "";
+  // An adjustment moves the profile's shutter.
+  adjustment.disabled = profile.value === "";
+  if (adjustment.disabled && adjustment.value !== noAdjustment) {
+    adjustment.value = noAdjustment;
+    adjustmentNote.textContent = "The adjustment is back to None, as it needs a profile.";
+  }
   setSelecting(false);
 }
 
@@ -1531,11 +1571,28 @@ frame.addEventListener("lostpointercapture", () => {
 // Enter in the id field submits the form too.
 photoForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  // Without a profile the request has none.
-  takePhoto({ id: coinID.value, side: photoForm.elements.side.value, profile: profile.value || undefined });
+  // Without a profile the request has none, and at None no adjustment.
+  takePhoto({ id: coinID.value, side: photoForm.elements.side.value, profile: profile.value || undefined, adjust: Number(adjustment.value) || undefined });
 });
 
-// The question is about the id, the side and the profile of its photo.
+// Both sides of a coin get the same adjustment, and the next coin none.
+coinID.addEventListener("input", () => {
+  const id = coinID.value.trim();
+  if (id === adjustedID) {
+    return;
+  }
+  adjustedID = id;
+  if (adjustment.value !== noAdjustment) {
+    adjustment.value = noAdjustment;
+    adjustmentNote.textContent = "The adjustment is back to None, as the coin id changed.";
+  }
+});
+
+adjustment.addEventListener("input", () => {
+  adjustmentNote.textContent = "";
+});
+
+// The question is about the id, the side, the adjustment and the profile of its photo.
 photoForm.addEventListener("input", () => {
   question.hidden = true;
 });
