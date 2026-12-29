@@ -508,6 +508,47 @@ func TestJPEGKeepsTheAdjustment(t *testing.T) {
 	}
 }
 
+// A clipped photo with a brighter adjustment gets the color saved with the
+// profile, and the exposure error is taken as 0.
+func TestJPEGClippedWithReference(t *testing.T) {
+	ts := photoFolder(t)
+	writeFile(t, ts.dir, "1-obverse.dng", string(testPhoto(1, 1, 1).DNG()))
+	adjusted := record.Record{
+		Profile: adjustProfile(),
+		Adjust:  1,
+	}
+	saveRecord(t, ts.dir, "1-obverse", adjusted)
+	a := ts.makeJPEG(t, jpegOf("1-obverse.dng", "", true))
+	if a.code != http.StatusCreated || !a.Clipped || a.ExposureError == nil || *a.ExposureError != 0 || a.Large {
+		t.Errorf("got %d %s, want 201, clipped and an error of 0", a.code, a.body)
+	}
+	wantJPEGFile(t, filepath.Join(ts.dir, "1-obverse.jpg"), 1, 1, 1)
+	if got, err := record.Load(ts.dir, "1-obverse"); err != nil || got != adjusted {
+		t.Errorf("the record is %+v, %v, want %+v", got, err, adjusted)
+	}
+
+	// The saved profile macro has no saved color.
+	before := folderState(t, ts.dir)
+	a = ts.makeJPEG(t, jpegOf("1-obverse.dng", "macro", true))
+	want := `{"error":"the sampling region is clipped, and the profile has no saved background color to use instead","clipped":true}`
+	if a.code != http.StatusUnprocessableEntity || a.body != want {
+		t.Errorf("without a saved color: got %d %s, want 422 %s", a.code, a.body, want)
+	}
+	wantState(t, ts.dir, before)
+}
+
+// Without the fallback, a JPEG's answer has no "clipped".
+func TestJPEGNotClipped(t *testing.T) {
+	ts := photoFolder(t)
+	saveRecord(t, ts.dir, "1-obverse", record.Record{
+		Profile: adjustProfile(),
+		Adjust:  1,
+	})
+	if a := ts.makeJPEG(t, jpegOf("1-obverse.dng", "", true)); a.code != http.StatusCreated || strings.Contains(a.body, "clipped") {
+		t.Errorf("got %d %s, want 201 without clipped", a.code, a.body)
+	}
+}
+
 func TestJPEGAdjustmentOutOfRange(t *testing.T) {
 	ts := photoFolder(t)
 	writeFile(t, ts.dir, "1-obverse.jpg", "old JPEG")

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jlegate/coinbench/internal/camera"
+	"github.com/jlegate/coinbench/internal/profile"
 )
 
 // The page's side of taking photos.
@@ -1345,5 +1346,311 @@ func TestReplaceKeepsTheProfile(t *testing.T) {
 	p.press("ArrowDown", 40)
 	if got := p.js(`document.getElementById("question").checkVisibility()`); got != "false" {
 		t.Error("the question is still there with another profile")
+	}
+}
+
+// The page's side of an adjustment.
+
+// adjustPage opens the page on a photoCamera with the profiles adjustProfile()
+// and others, and a photo of a background at level.
+func adjustPage(t *testing.T, level float64, others ...profile.Profile) (*page, *testServer, *photoCamera) {
+	t.Helper()
+	cam := newPhotoCamera()
+	cam.data = testPhoto(level, level, level).DNG()
+	p, ts := profilesPage(t, cam, append([]profile.Profile{adjustProfile()}, others...)...)
+	return p, ts, cam
+}
+
+// adjustTo chooses an adjustment as the keyboard does, by its value.
+func (p *page) adjustTo(value string) {
+	p.t.Helper()
+	p.js(fmt.Sprintf(`
+		adjustment.value = %q;
+		adjustment.dispatchEvent(new Event("input", { bubbles: true }));
+		adjustment.dispatchEvent(new Event("change", { bubbles: true }));`, value))
+}
+
+// adjustment returns the adjustment's value, and " disabled" after it while it is.
+func (p *page) adjustment() string {
+	p.t.Helper()
+	return unquote(p.t, p.js(`adjustment.value + (adjustment.disabled ? " disabled" : "")`))
+}
+
+func (p *page) wantAdjustment(when, want string) {
+	p.t.Helper()
+	if got := p.adjustment(); got != want {
+		p.t.Errorf("%s the adjustment is %q, want %q", when, got, want)
+	}
+}
+
+func TestAdjustmentControl(t *testing.T) {
+	t.Parallel()
+	p, _, _ := adjustPage(t, 0.4)
+	got := unquote(t, p.js(`[
+		adjustment.labels[0].textContent,
+		adjustment.autocomplete,
+		adjustment.ariaDescribedByElements.map((e) => e.id).join(),
+		document.getElementById("adjustment-note").role,
+	].join("|")`))
+	if want := "Adjustment|off|adjustment-note|status"; got != want {
+		t.Errorf("the control has %q, want %q", got, want)
+	}
+	var values []string
+	for i := range 19 {
+		values = append(values, fmt.Sprintf("%.4f", float64(i-9)/3))
+	}
+	if got := unquote(t, p.js(`Array.from(adjustment.options, (option) => option.value).join(" ")`)); got != strings.Join(values, " ") {
+		t.Errorf("the values are %q, want %q", got, strings.Join(values, " "))
+	}
+	const words = "3 stops darker|2 2/3 stops darker|2 1/3 stops darker|2 stops darker|1 2/3 stops darker|1 1/3 stops darker|" +
+		"1 stop darker|2/3 stop darker|1/3 stop darker|None|1/3 stop brighter|2/3 stop brighter|1 stop brighter|" +
+		"1 1/3 stops brighter|1 2/3 stops brighter|2 stops brighter|2 1/3 stops brighter|2 2/3 stops brighter|3 stops brighter"
+	if got := unquote(t, p.js(`Array.from(adjustment.options, (option) => option.text).join("|")`)); got != words {
+		t.Errorf("the choices are %q, want %q", got, words)
+	}
+
+	note := func() string {
+		return unquote(t, p.js(`document.getElementById("adjustment-note").textContent`))
+	}
+	const reset = "The adjustment is back to None, as it needs a profile."
+
+	p.wantAdjustment("before a profile is chosen", "0.0000 disabled")
+	p.chooseProfile("macro")
+	p.wantAdjustment("with a profile", "0.0000")
+	// At None nothing goes back.
+	p.chooseProfile("")
+	if got := note(); got != "" {
+		t.Errorf("without a profile at None the status line says %q, want nothing", got)
+	}
+	p.chooseProfile("macro")
+	p.adjustTo("-1.0000")
+	p.chooseProfile("")
+	p.wantAdjustment("back without a profile", "0.0000 disabled")
+	if got := note(); got != reset {
+		t.Errorf("without a profile the status line says %q, want %q", got, reset)
+	}
+
+	// Deleting the profile is the same.
+	p.chooseProfile("macro")
+	p.adjustTo("0.3333")
+	if got := note(); got != "" {
+		t.Errorf("after a choice the status line says %q, want nothing", got)
+	}
+	p.click("delete-profile")
+	p.click("delete")
+	p.waitProfileNote("after deleting", "Deleted the profile macro")
+	p.wantAdjustment("after deleting", "0.0000 disabled")
+	if got := note(); got != reset {
+		t.Errorf("after deleting the status line says %q, want %q", got, reset)
+	}
+}
+
+func TestAdjustedPhoto(t *testing.T) {
+	t.Parallel()
+	p, ts, cam := adjustPage(t, 0.2)
+	p.typeID("1")
+	p.chooseProfile("macro")
+	p.adjustTo("-1.0000")
+	letGo := hold(t, cam)
+	p.click("take-photo")
+	cam.waitPhotos(t, 1)
+	p.wantAdjustment("during the photo", "-1.0000")
+	letGo()
+	p.waitPhotoNote("after the photo", ts.savedBoth("1-obverse")+"\nAdjustment: 1 stop darker, taken with shutter 1/125.\nWith the profile macro the background was on target")
+	p.wantRequests("after the photo", `POST /api/captures {"id":"1","side":"obverse","profile":"macro","adjust":-1}`, "GET /api/photos")
+	p.wantAdjustment("after the photo", "-1.0000")
+
+	// At None the request is as without the control.
+	p.typeID("2")
+	p.click("take-photo")
+	p.waitPhotoNote("at None", ts.savedBoth("2-obverse")+"\nWith the profile macro the background was 1.00 stop too dark\nWarning: that is a lot. The light or the camera may have moved.")
+	p.wantRequests("at None", `POST /api/captures {"id":"2","side":"obverse","profile":"macro"}`, "GET /api/photos")
+	cam.wantShutters(t, "1/125", "1/60")
+}
+
+// A refusal before the photo shows as any refusal does.
+func TestAdjustmentRefusedOnThePage(t *testing.T) {
+	t.Parallel()
+	noReference := adjustProfile()
+	noReference.Name = "plain"
+	noReference.Reference = profile.RB{}
+	p, _, cam := adjustPage(t, 0.4, noReference)
+	p.typeID("1")
+	p.chooseProfile("plain")
+	p.adjustTo("0.3333")
+	p.click("take-photo")
+	p.waitPhotoNote("after the refusal", "Not saved: a brighter adjustment needs the profile's saved background color. Measure the sampling region and save it first")
+	cam.wantPhotos(t, 0)
+}
+
+// Another coin id puts the adjustment back at None, and says so once.
+func TestAdjustmentReset(t *testing.T) {
+	t.Parallel()
+	other := adjustProfile()
+	other.Name = "other"
+	p, _, _ := adjustPage(t, 0.2, other)
+	p.typeID("1")
+	p.chooseProfile("macro")
+	p.adjustTo("-1.0000")
+	p.js(`{
+		window.statusWrites = 0;
+		new MutationObserver((records) => { statusWrites += records.length; })
+			.observe(document.getElementById("adjustment-note"), { subtree: true, childList: true, characterData: true });
+	}`)
+	note := func() string {
+		return unquote(t, p.js(`document.getElementById("adjustment-note").textContent`))
+	}
+
+	// None of these is another coin.
+	p.typeID("1 ")
+	p.js(`document.querySelector("[value=reverse]").click()`)
+	p.click("take-photo")
+	waitFor(t, "the photo's note", func() bool { return strings.HasPrefix(p.photoNote(), "Saved") })
+	p.chooseProfile("other")
+	p.wantAdjustment("with the same coin", "-1.0000")
+	if got := p.js("statusWrites"); got != "0" || note() != "" {
+		t.Errorf("with the same coin the status line was written %s times: %q", got, note())
+	}
+
+	p.typeID("2")
+	p.wantAdjustment("with another coin", "0.0000")
+	const reset = "The adjustment is back to None, as the coin id changed."
+	if got := p.js("statusWrites"); got != "1" || note() != reset {
+		t.Errorf("with another coin the status line was written %s times: %q, want once %q", got, note(), reset)
+	}
+	p.typeID("3")
+	if got := p.js("statusWrites"); got != "1" {
+		t.Errorf("at None another coin wrote the status line %s times, want no more", got)
+	}
+
+	p.adjustTo("0.6667")
+	if note() != "" {
+		t.Errorf("after a choice the status line says %q, want nothing", note())
+	}
+}
+
+func TestAdjustmentQuestion(t *testing.T) {
+	t.Parallel()
+	p, _, cam := adjustPage(t, 0.2)
+	p.typeID("1")
+	p.chooseProfile("macro")
+	p.adjustTo("-1.0000")
+	p.click("take-photo")
+	waitFor(t, "the photo", func() bool { return strings.HasPrefix(p.photoNote(), "Saved") })
+	p.click("take-photo")
+	p.waitQuestion()
+	const want = `"1-obverse.dng is already there. Replace it with a new photo and a JPEG with the profile macro, 1 stop darker?"`
+	if got := p.js(`document.getElementById("question-text").textContent`); got != want {
+		t.Errorf("the question says %s, want %s", got, want)
+	}
+	p.requests()
+	p.click("replace")
+	waitFor(t, "the photo again", func() bool { return cam.photos() == 2 && strings.HasPrefix(p.photoNote(), "Saved") })
+	p.wantRequests("after Replace it", `POST /api/captures {"id":"1","side":"obverse","profile":"macro","adjust":-1,"replace":true}`, "GET /api/photos")
+
+	p.click("take-photo")
+	p.waitQuestion()
+	p.adjustTo("-0.6667")
+	if got := p.js(`document.getElementById("question").checkVisibility()`); got != "false" {
+		t.Error("the question is still there with another adjustment")
+	}
+}
+
+func TestAdjustmentWithTheKeyboard(t *testing.T) {
+	t.Parallel()
+	p, _, _ := adjustPage(t, 0.2)
+	p.chooseProfile("macro")
+	p.focusOn("coin-id")
+	var order []string
+	for range 3 {
+		p.press("Tab", 9)
+		order = append(order, p.focused())
+	}
+	// The sides are one stop for the Tab key.
+	if got := strings.Join(order, " "); got != "INPUT adjustment take-photo" {
+		t.Errorf("the Tab key goes to %s, want the side, the adjustment and Take photo", got)
+	}
+	p.focusOn("adjustment")
+	p.press("ArrowDown", 40)
+	p.wantAdjustment("after the arrow down", "0.3333")
+}
+
+func TestNoteForAnAdjustment(t *testing.T) {
+	t.Parallel()
+	p, _, _ := adjustPage(t, 0.2)
+	const (
+		saved          = "Saved 1.dng and 1.jpg in /coins"
+		fromReference  = "Warning: the adjustment clipped the background. The JPEG has the color that was saved with the profile, and its brightness could not be checked."
+		clippedNoJPEG  = "Warning: no JPEG. The sampling region is clipped, so the photo is too bright to correct."
+		notBack        = "Warning: the shutter could not be put back to 1/60: no answer"
+		slow           = "Warning: the adjustment needed a 2 s shutter."
+		onTarget       = "With the profile macro the background was on target"
+		brighterAt1_30 = "Adjustment: 1 stop brighter, taken with shutter 1/30."
+	)
+	zero := 0.0
+	for _, tt := range []struct {
+		name   string
+		answer captureResponse
+		want   []string
+	}{
+		{"clipped with a JPEG", captureResponse{
+			File:    "1.dng",
+			Folder:  "/coins",
+			Profile: "macro",
+			Adjust:  1,
+			Shutter: "1/30",
+			JPEG:    "1.jpg",
+			Clipped: true,
+		}, []string{saved, brighterAt1_30, fromReference}},
+		{"clipped without a JPEG, adjusted", captureResponse{
+			File:      "1.dng",
+			Folder:    "/coins",
+			Profile:   "macro",
+			Adjust:    -1,
+			Shutter:   "1/125",
+			Clipped:   true,
+			JPEGError: "the sampling region is clipped",
+		}, []string{"Saved 1.dng in /coins", "Adjustment: 1 stop darker, taken with shutter 1/125.", clippedNoJPEG}},
+		{"clipped without a JPEG", captureResponse{
+			File:      "1.dng",
+			Folder:    "/coins",
+			Profile:   "macro",
+			Clipped:   true,
+			JPEGError: "the sampling region is clipped",
+		}, []string{"Saved 1.dng in /coins", clippedNoJPEG}},
+		{"the shutter not back", captureResponse{
+			File:          "1.dng",
+			Folder:        "/coins",
+			Profile:       "macro",
+			Adjust:        1,
+			Shutter:       "1/30",
+			ShutterError:  "the shutter could not be put back to 1/60: no answer",
+			JPEG:          "1.jpg",
+			ExposureError: &zero,
+		}, []string{saved, brighterAt1_30, notBack, onTarget}},
+		{"a slow shutter", captureResponse{
+			File:          "1.dng",
+			Folder:        "/coins",
+			Profile:       "macro",
+			Adjust:        2.6667,
+			Shutter:       "2",
+			Slow:          true,
+			JPEG:          "1.jpg",
+			ExposureError: &zero,
+		}, []string{saved, "Adjustment: 2 2/3 stops brighter, taken with shutter 2.", slow, onTarget}},
+		{"a slow name, not slow", captureResponse{
+			File:          "1.dng",
+			Folder:        "/coins",
+			Profile:       "macro",
+			Adjust:        -0.3333,
+			Shutter:       "2",
+			JPEG:          "1.jpg",
+			ExposureError: &zero,
+		}, []string{saved, "Adjustment: 1/3 stop darker, taken with shutter 2.", onTarget}},
+	} {
+		got := unquote(t, p.js("savedLines("+mustJSON(t, tt.answer)+`).join("\n")`))
+		if want := strings.Join(tt.want, "\n"); got != want {
+			t.Errorf("%s: the page says %q, want %q", tt.name, got, want)
+		}
 	}
 }

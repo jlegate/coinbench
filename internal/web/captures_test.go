@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/jlegate/coinbench/internal/camera"
 	"github.com/jlegate/coinbench/internal/profile"
+	"github.com/jlegate/coinbench/internal/record"
 )
 
 // photoCamera is a testCamera whose photos the test controls. Without data, its
@@ -131,6 +133,11 @@ type answer struct {
 	Clipped       bool     `json:"clipped"`
 	JPEGError     string   `json:"jpegError"`
 	RecordError   string   `json:"recordError"`
+
+	Adjust       float64 `json:"adjust"`
+	Shutter      string  `json:"shutter"`
+	Slow         bool    `json:"slow"`
+	ShutterError string  `json:"shutterError"`
 
 	Differs []difference `json:"differs"`
 }
@@ -933,4 +940,410 @@ func TestWait(t *testing.T) {
 	}
 	wantFile(t, filepath.Join(ts.dir, "1-obverse.dng"), "photo 1")
 	<-photo
+}
+
+// adjustProfile is the profile macro at the shutter that a photoCamera starts
+// at, with a saved background color, and a JPEG level as high as its target, so
+// that a JPEG's background is the photo's. The saved color is a camera's, with
+// less red and blue than green, so a clipped background comes out white.
+func adjustProfile() profile.Profile {
+	p := testProfile()
+	p.Shutter = "1/60"
+	p.JPEGLevel = 0.4
+	p.Reference = profile.RB{R: 0.5, B: 0.8}
+	return p
+}
+
+// startAdjusted returns a server with p as the profile macro, and a camera that
+// takes photo. The folder is there.
+func startAdjusted(t *testing.T, p profile.Profile, level float64) (*testServer, *photoCamera) {
+	t.Helper()
+	ts, cam := startWithProfile(t, testPhoto(level, level, level))
+	ts.saveProfile(t, p)
+	if err := os.MkdirAll(ts.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return ts, cam
+}
+
+func adjustedCapture(id string, adjust float64, replace bool) string {
+	return fmt.Sprintf(`{"id":%q,"side":"obverse","profile":"macro","adjust":%v,"replace":%v}`, id, adjust, replace)
+}
+
+// wantShutters checks the shutter at each photo.
+func (c *photoCamera) wantShutters(t *testing.T, want ...string) {
+	t.Helper()
+	c.photoMu.Lock()
+	defer c.photoMu.Unlock()
+	if !slices.Equal(c.shutters, want) {
+		t.Errorf("the photos were taken at %q, want %q", c.shutters, want)
+	}
+}
+
+// wantWrites checks what the camera was told to set, in its order, and
+// forgets it.
+func (c *testCamera) wantWrites(t *testing.T, want string) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if got := strings.Join(c.changes, " "); got != want {
+		t.Errorf("the camera was set %q, want %q", got, want)
+	}
+	c.changes = nil
+}
+
+func wantAdjustedRecord(t *testing.T, dir, base string, p profile.Profile, adjust float64) {
+	t.Helper()
+	got, err := record.Load(dir, base)
+	if want := (record.Record{Profile: p, Adjust: adjust}); err != nil || got != want {
+		t.Errorf("the record of %s is %+v, %v, want %+v", base, got, err, want)
+	}
+}
+
+// The JPEG and the record keep the adjustment, and the profile is not changed.
+func TestAdjustedCapture(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		level   float64 // of the photo
+		adjust  float64
+		shutter string
+	}{
+		{"brighter", 0.8, 1, "1/30"},
+		{"darker", 0.2, -1, "1/125"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, cam := startAdjusted(t, adjustProfile(), tt.level)
+			before := folderState(t, ts.profiles.Dir)
+			a := ts.capture(t, adjustedCapture("1", tt.adjust, false))
+			if a.code != http.StatusCreated || a.JPEG != "1-obverse.jpg" || a.Adjust != tt.adjust || a.Shutter != tt.shutter {
+				t.Errorf("got %d %s, want 201 with a JPEG, the adjustment and %s", a.code, a.body, tt.shutter)
+			}
+			if a.ExposureError == nil || math.Abs(*a.ExposureError) > 0.001 || a.Large || a.Clipped || a.Slow || a.ShutterError != "" {
+				t.Errorf("got %s, want an exposure error near 0 and no warning", a.body)
+			}
+			cam.wantShutters(t, tt.shutter)
+			wantJPEGFile(t, filepath.Join(ts.dir, "1-obverse.jpg"), tt.level, tt.level, tt.level)
+			wantAdjustedRecord(t, ts.dir, "1-obverse", adjustProfile(), tt.adjust)
+
+			// Made again from the photo and its record.
+			if j := ts.makeJPEG(t, jpegOf("1-obverse.dng", "", true)); j.code != http.StatusCreated || j.Clipped {
+				t.Errorf("made again: got %d %s, want 201", j.code, j.body)
+			}
+			wantJPEGFile(t, filepath.Join(ts.dir, "1-obverse.jpg"), tt.level, tt.level, tt.level)
+			wantAdjustedRecord(t, ts.dir, "1-obverse", adjustProfile(), tt.adjust)
+
+			// The same photo without an adjustment is corrected to the target.
+			a = ts.capture(t, captureWith("2", "macro", false))
+			if a.code != http.StatusCreated || a.Adjust != 0 || a.Shutter != "" || strings.Contains(a.body, "adjust") {
+				t.Errorf("without an adjustment: got %d %s, want 201 without one", a.code, a.body)
+			}
+			wantJPEGFile(t, filepath.Join(ts.dir, "2-obverse.jpg"), 0.4, 0.4, 0.4)
+			wantAdjustedRecord(t, ts.dir, "2-obverse", adjustProfile(), 0)
+			wantState(t, ts.profiles.Dir, before)
+		})
+	}
+}
+
+// Refused before the photo: nothing is taken, set or saved.
+func TestAdjustmentRefused(t *testing.T) {
+	noShutter := adjustProfile()
+	noShutter.Shutter = ""
+	bulb := adjustProfile()
+	bulb.Shutter = "bulb"
+	noReference := adjustProfile()
+	noReference.Reference = profile.RB{}
+	slowest := adjustProfile()
+	slowest.Shutter = "1/30"
+	const outOfRange = `{"error":"the adjustment must be from -3 to 3 stops"}`
+	for _, tt := range []struct {
+		name string
+		p    profile.Profile
+		body string
+		code int
+		// want is the whole answer, or with prefix the start of its error.
+		want   string
+		prefix bool
+	}{
+		{"too far up", adjustProfile(), adjustedCapture("1", 3.01, false), http.StatusBadRequest, outOfRange, false},
+		{"too far down", adjustProfile(), adjustedCapture("1", -3.01, false), http.StatusBadRequest, outOfRange, false},
+		{"far too far", adjustProfile(), adjustedCapture("1", 1e9, false), http.StatusBadRequest, outOfRange, false},
+		// The rest is Go's own text, which changes between releases.
+		{"not a number", adjustProfile(), `{"id":"1","side":"obverse","profile":"macro","adjust":"1"}`, http.StatusBadRequest, "bad request: ", true},
+		{"no profile", adjustProfile(), `{"id":"1","side":"obverse","adjust":-1}`, http.StatusBadRequest, `{"error":"an adjustment needs a profile"}`, false},
+		{"no shutter", noShutter, adjustedCapture("1", -1, false), http.StatusBadRequest, `{"error":"the profile macro has no shutter to adjust from"}`, false},
+		{"bulb", bulb, adjustedCapture("1", 1, false), http.StatusBadRequest, `{"error":"the profile macro has no shutter to adjust from"}`, false},
+		{"brighter without a saved color", noReference, adjustedCapture("1", 0.3333, false), http.StatusBadRequest,
+			`{"error":"a brighter adjustment needs the profile's saved background color. Measure the sampling region and save it first"}`, false},
+		{"slower than the camera's slowest", slowest, adjustedCapture("1", 1, false), http.StatusBadRequest,
+			`{"error":"the camera does not offer that value: the adjustment from 1/30 needs a shutter slower than its slowest, 1/30"}`, false},
+		{"faster than the camera's fastest", slowest, adjustedCapture("1", -3, false), http.StatusBadRequest,
+			`{"error":"the camera does not offer that value: the adjustment from 1/30 needs a shutter faster than its fastest, 1/125"}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, cam := startAdjusted(t, tt.p, 0.4)
+			before := folderState(t, ts.dir)
+			profileBefore := folderState(t, ts.profiles.Dir)
+			a := ts.capture(t, tt.body)
+			if tt.prefix && (a.code != tt.code || !strings.HasPrefix(a.Error, tt.want)) {
+				t.Errorf("got %d %s, want %d %q...", a.code, a.body, tt.code, tt.want)
+			}
+			if !tt.prefix && (a.code != tt.code || a.body != tt.want) {
+				t.Errorf("got %d %s, want %d %s", a.code, a.body, tt.code, tt.want)
+			}
+			cam.wantPhotos(t, 0)
+			cam.wantWrites(t, "")
+			wantState(t, ts.dir, before)
+			wantState(t, ts.profiles.Dir, profileBefore)
+		})
+	}
+}
+
+// A refusal that needs only the profile comes before the question about a
+// photo that is there.
+func TestAdjustmentRefusedBeforeExists(t *testing.T) {
+	noShutter := adjustProfile()
+	noShutter.Shutter = ""
+	noReference := adjustProfile()
+	noReference.Reference = profile.RB{}
+	for name, p := range map[string]profile.Profile{"no shutter": noShutter, "no saved color": noReference} {
+		t.Run(name, func(t *testing.T) {
+			ts, cam := startAdjusted(t, p, 0.4)
+			writeFile(t, ts.dir, "1-obverse.dng", "old photo")
+			before := folderState(t, ts.dir)
+			a := ts.capture(t, adjustedCapture("1", 1, false))
+			if a.code != http.StatusBadRequest || a.Exists != "" {
+				t.Errorf("got %d %s, want 400 and not the photo that is there", a.code, a.body)
+			}
+			cam.wantPhotos(t, 0)
+			wantState(t, ts.dir, before)
+		})
+	}
+}
+
+// A darker adjustment needs no saved color, and an adjustment of 0 no profile.
+func TestAdjustmentNotNeeded(t *testing.T) {
+	noReference := adjustProfile()
+	noReference.Reference = profile.RB{}
+	ts, cam := startAdjusted(t, noReference, 0.2)
+	if a := ts.capture(t, adjustedCapture("1", -1, false)); a.code != http.StatusCreated || a.JPEG == "" || a.Shutter != "1/125" {
+		t.Errorf("darker without a saved color: got %d %s, want 201 with a JPEG at 1/125", a.code, a.body)
+	}
+	if a := ts.capture(t, `{"id":"2","side":"obverse","adjust":0}`); a.code != http.StatusCreated || a.Profile != "" || a.WhiteBalance != "camera" || strings.Contains(a.body, "adjust") {
+		t.Errorf("0 without a profile: got %d %s, want a plain JPEG", a.code, a.body)
+	}
+	cam.wantShutters(t, "1/125", "1/60")
+}
+
+// The shutter is set for the photo and put back after it.
+func TestShutterAroundThePhoto(t *testing.T) {
+	ts, cam := startAdjusted(t, adjustProfile(), 0.2)
+	ts.capture(t, adjustedCapture("1", -1, false))
+	cam.wantShutters(t, "1/125")
+	cam.wantWrites(t, "shutter=1/125 shutter=1/60")
+	cam.waitValue(t, camera.Shutter, "1/60")
+
+	// The camera has the adjusted shutter already.
+	cam.set(func() { cam.settings[camera.Shutter] = offers("1/125", "1/30 1/45 1/60 1/90 1/125") })
+	ts.capture(t, adjustedCapture("2", -1, false))
+	cam.wantShutters(t, "1/125", "1/125")
+	cam.wantWrites(t, "")
+
+	// A shutter set by hand is not used, and comes back.
+	cam.set(func() { cam.settings[camera.Shutter] = offers("1/45", "1/30 1/45 1/60 1/90 1/125") })
+	ts.capture(t, adjustedCapture("3", -1, false))
+	cam.wantShutters(t, "1/125", "1/125", "1/125")
+	cam.wantWrites(t, "shutter=1/125 shutter=1/45")
+	cam.waitValue(t, camera.Shutter, "1/45")
+
+	// Without an adjustment, the shutter is as it is.
+	ts.capture(t, captureWith("4", "macro", false))
+	cam.wantShutters(t, "1/125", "1/125", "1/125", "1/45")
+	cam.wantWrites(t, "")
+}
+
+// The adjusted shutter is not a setting that differs from the profile's.
+func TestAdjustedDiffers(t *testing.T) {
+	p := adjustProfile()
+	p.ISO = "400"
+	p.Aperture = "11"
+	ts, _ := startAdjusted(t, p, 0.2)
+	a := ts.capture(t, adjustedCapture("1", -1, false))
+	want := []difference{
+		{Setting: camera.ISO, Camera: "100", Profile: "400"},
+		{Setting: camera.Aperture, Camera: "8", Profile: "11"},
+	}
+	if a.code != http.StatusCreated || !slices.Equal(a.Differs, want) {
+		t.Errorf("got %d %s, want 201 with the ISO and the aperture", a.code, a.body)
+	}
+
+	// Without an adjustment the shutter differs as before.
+	p.Shutter = "1/30"
+	ts.saveProfile(t, p)
+	a = ts.capture(t, captureWith("2", "macro", false))
+	want = []difference{
+		{Setting: camera.ISO, Camera: "100", Profile: "400"},
+		{Setting: camera.Shutter, Camera: "1/60", Profile: "1/30"},
+		{Setting: camera.Aperture, Camera: "8", Profile: "11"},
+	}
+	if a.code != http.StatusCreated || !slices.Equal(a.Differs, want) {
+		t.Errorf("without an adjustment: got %d %s, want all three", a.code, a.body)
+	}
+}
+
+// The shutter could not be put back to bulb, so an adjustment is refused.
+func TestAdjustmentOnBulb(t *testing.T) {
+	cam := &photoCamera{testCamera: newBulbCamera()}
+	cam.data = testPhoto(0.4, 0.4, 0.4).DNG()
+	ts := startConnected(t, cam)
+	p := adjustProfile()
+	p.Shutter = "0.5"
+	ts.saveProfile(t, p)
+	if err := os.MkdirAll(ts.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := folderState(t, ts.dir)
+	a := ts.capture(t, adjustedCapture("1", -1, false))
+	want := `{"error":"the camera's shutter is not one of its choices: it is on \"bulb\". Choose a shutter on the page, or set the adjustment to None"}`
+	if a.code != http.StatusConflict || a.body != want {
+		t.Errorf("got %d %s, want 409 %s", a.code, a.body, want)
+	}
+	cam.wantPhotos(t, 0)
+	cam.wantWrites(t, "")
+	wantState(t, ts.dir, before)
+
+	if a := ts.capture(t, captureWith("1", "macro", false)); a.code != http.StatusCreated {
+		t.Errorf("without an adjustment: got %d %s, want 201", a.code, a.body)
+	}
+	cam.wantShutters(t, "bulb")
+}
+
+// The camera refuses before the photo.
+func TestAdjustmentCameraRefuses(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		change  func(cam *testCamera)
+		code    int
+		changes string
+	}{
+		{"the first write", func(cam *testCamera) { cam.refuse = camera.ErrNotReady }, http.StatusServiceUnavailable, "shutter=1/125"},
+		{"the dial off M", func(cam *testCamera) { cam.fail = camera.ErrNotManual }, http.StatusConflict, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, cam := startAdjusted(t, adjustProfile(), 0.2)
+			cam.set(func() { tt.change(cam.testCamera) })
+			before := folderState(t, ts.dir)
+			if a := ts.capture(t, adjustedCapture("1", -1, false)); a.code != tt.code {
+				t.Errorf("got %d %s, want %d", a.code, a.body, tt.code)
+			}
+			cam.wantPhotos(t, 0)
+			cam.wantWrites(t, tt.changes)
+			wantState(t, ts.dir, before)
+		})
+	}
+}
+
+// The photo is kept when the shutter can't be put back.
+func TestShutterNotPutBack(t *testing.T) {
+	ts, cam := startAdjusted(t, adjustProfile(), 0.2)
+	cam.setPhoto(func() {
+		cam.during = func() { cam.set(func() { cam.refuse = errors.New("no answer") }) }
+	})
+	a := ts.capture(t, adjustedCapture("1", -1, false))
+	if a.code != http.StatusCreated || a.JPEG != "1-obverse.jpg" || a.ShutterError != "the shutter could not be put back to 1/60: no answer" {
+		t.Errorf("got %d %s, want 201 with a JPEG and why the shutter is not back", a.code, a.body)
+	}
+	cam.wantWrites(t, "shutter=1/125 shutter=1/60")
+	wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg", "1-obverse.json")
+	wantAdjustedRecord(t, ts.dir, "1-obverse", adjustProfile(), -1)
+}
+
+// The shutter is put back when the photo fails, and the answer is the photo's.
+func TestAdjustedPhotoFails(t *testing.T) {
+	ts, cam := startAdjusted(t, adjustProfile(), 0.2)
+	cam.setPhoto(func() { cam.failWith = fmt.Errorf("%w: busy", camera.ErrNotReady) })
+	a := ts.capture(t, adjustedCapture("1", -1, false))
+	if want := `{"error":"the camera is not ready: busy"}`; a.code != http.StatusServiceUnavailable || a.body != want {
+		t.Errorf("got %d %s, want 503 %s", a.code, a.body, want)
+	}
+	cam.wantWrites(t, "shutter=1/125 shutter=1/60")
+	cam.waitValue(t, camera.Shutter, "1/60")
+	wantFiles(t, ts.dir)
+
+	// And when the shutter can't be put back either, the error says both.
+	cam.setPhoto(func() {
+		cam.during = func() { cam.set(func() { cam.refuse = errors.New("no answer") }) }
+	})
+	a = ts.capture(t, adjustedCapture("1", -1, false))
+	if want := `{"error":"the camera is not ready: busy, and the shutter could not be put back to 1/60: no answer"}`; a.code != http.StatusServiceUnavailable || a.body != want {
+		t.Errorf("got %d %s, want 503 %s", a.code, a.body, want)
+	}
+	wantFiles(t, ts.dir)
+}
+
+// A brighter adjustment that clips the background gets a JPEG with the
+// profile's saved color.
+func TestAdjustedCaptureClipped(t *testing.T) {
+	ts, cam := startAdjusted(t, adjustProfile(), 1)
+	before := folderState(t, ts.profiles.Dir)
+	a := ts.capture(t, adjustedCapture("1", 1, false))
+	if a.code != http.StatusCreated || a.JPEG != "1-obverse.jpg" || !a.Clipped || a.JPEGError != "" {
+		t.Errorf("got %d %s, want 201 with a JPEG and clipped", a.code, a.body)
+	}
+	if a.ExposureError != nil || a.Large || strings.Contains(a.body, "exposureError") {
+		t.Errorf("got %s, want no exposure error", a.body)
+	}
+	cam.wantShutters(t, "1/30")
+	wantJPEGFile(t, filepath.Join(ts.dir, "1-obverse.jpg"), 1, 1, 1)
+	wantAdjustedRecord(t, ts.dir, "1-obverse", adjustProfile(), 1)
+	wantState(t, ts.profiles.Dir, before)
+
+	// Darker, a clipped background gets no JPEG, as without an adjustment.
+	a = ts.capture(t, adjustedCapture("2", -1, false))
+	want := fmt.Sprintf(`{"file":"2-obverse.dng","folder":%q,"profile":"macro","adjust":-1,"shutter":"1/125","clipped":true,"jpegError":"the sampling region is clipped"}`, ts.dir)
+	if a.code != http.StatusCreated || a.body != want {
+		t.Errorf("darker: got %d %s, want 201 %s", a.code, a.body, want)
+	}
+	wantFiles(t, ts.dir, "1-obverse.dng", "1-obverse.jpg", "1-obverse.json", "2-obverse.dng")
+
+	// Without the JPEG, the answer has why, and not clipped, which would say
+	// that the background is why.
+	cam.setPhoto(func() {
+		cam.during = func() {
+			if err := os.WriteFile(filepath.Join(ts.dir, "3-obverse.jpg"), []byte("other"), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	a = ts.capture(t, adjustedCapture("3", 1, false))
+	want = fmt.Sprintf(`{"file":"3-obverse.dng","folder":%q,"profile":"macro","adjust":1,"shutter":"1/30","jpegError":"there already is a 3-obverse.jpg"}`, ts.dir)
+	if a.code != http.StatusCreated || a.body != want {
+		t.Errorf("not saved: got %d %s, want 201 %s", a.code, a.body, want)
+	}
+	wantFile(t, filepath.Join(ts.dir, "3-obverse.jpg"), "other")
+}
+
+// The answer says when a brighter adjustment needed a shutter slower than 1 s.
+func TestAdjustedSlowShutter(t *testing.T) {
+	p := adjustProfile()
+	ts, cam := startAdjusted(t, p, 0.4)
+	cam.set(func() { cam.settings[camera.Shutter] = offers("0.5", "2 1.5 1 0.7 0.5 0.3 1/4") })
+	for i, tt := range []struct {
+		from    string
+		adjust  float64
+		shutter string
+		slow    bool
+	}{
+		{"0.5", 2, "2", true},
+		{"0.5", 1, "1", false},
+		{"0.5", -1, "1/4", false},
+		// Slow, but faster than the profile's: the adjustment didn't need it.
+		{"2", -0.3333, "1.5", false},
+	} {
+		p.Shutter = tt.from
+		ts.saveProfile(t, p)
+		a := ts.capture(t, adjustedCapture(fmt.Sprint(i), tt.adjust, false))
+		if a.code != http.StatusCreated || a.Shutter != tt.shutter || a.Slow != tt.slow {
+			t.Errorf("%v from %s: got %d %s, want %s and slow %v", tt.adjust, tt.from, a.code, a.body, tt.shutter, tt.slow)
+		}
+	}
 }

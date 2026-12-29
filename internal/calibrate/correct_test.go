@@ -114,3 +114,68 @@ func TestErrors(t *testing.T) {
 		t.Errorf("got %v, want ErrTooDark", err)
 	}
 }
+
+// A brighter adjustment that clips the background takes the color saved with
+// the profile, and the exposure is not known.
+func TestClippedWithReference(t *testing.T) {
+	saved := good
+	saved.Reference = profile.RB{R: 0.5, B: 0.8}
+	tinted := saved
+	tinted.Tint = profile.RB{R: 0.98, B: 1.04}
+	for _, tt := range []struct {
+		name      string
+		p         profile.Profile
+		m         Measurement
+		adjust    float64
+		red, blue float64
+	}{
+		{"clipped pixels, a third brighter", saved, Measurement{R: 0.5, G: 0.9, B: 0.7, Clipped: 3}, 0.3333, 2, 1.25},
+		{"green at 1, 3 stops brighter", saved, Measurement{R: 0.5, G: 1, B: 0.7}, 3, 2, 1.25},
+		{"with a tint", tinted, Measurement{R: 1, G: 1, B: 1}, 1, 0.98 / 0.5, 1.04 / 0.8},
+	} {
+		got, err := Correct(tt.p, tt.m, tt.adjust)
+		want := Correction{
+			Red:           tt.red,
+			Blue:          tt.blue,
+			Gain:          2, // the JPEG level over the target
+			FromReference: true,
+		}
+		if err != nil || !near(got.Red, want.Red) || !near(got.Blue, want.Blue) || got.Error != 0 || !near(got.Gain, want.Gain) || !got.FromReference {
+			t.Errorf("%s: got %+v, %v, want %+v", tt.name, got, err, want)
+		}
+	}
+
+	// Not clipped, the background is measured as without a saved color.
+	got, err := Correct(saved, Measurement{R: 0.4, G: 0.8, B: 0.2}, 1)
+	if want := (Correction{Red: 2, Blue: 4, Error: 0, Gain: 2}); err != nil || got != want {
+		t.Errorf("not clipped: got %+v, %v, want %+v", got, err, want)
+	}
+}
+
+func TestClippedWithoutReference(t *testing.T) {
+	saved := good
+	saved.Reference = profile.RB{R: 0.5, B: 0.8}
+	clipped := Measurement{R: 1, G: 1, B: 1, Clipped: 10}
+	for _, tt := range []struct {
+		name   string
+		p      profile.Profile
+		adjust float64
+		want   string
+	}{
+		{"brighter, no saved color", good, 1, "the sampling region is clipped, and the profile has no saved background color to use instead"},
+		{"no adjustment", saved, 0, "the sampling region is clipped"},
+		{"darker", saved, -1, "the sampling region is clipped"},
+	} {
+		got, err := Correct(tt.p, clipped, tt.adjust)
+		if !errors.Is(err, ErrClipped) || err.Error() != tt.want || got != (Correction{}) {
+			t.Errorf("%s: got %+v, %v, want ErrClipped and %q", tt.name, got, err, tt.want)
+		}
+	}
+
+	tiny := saved
+	tiny.Reference = profile.RB{R: 1e-320, B: 0.8}
+	got, err := Correct(tiny, clipped, 1)
+	if err == nil || err.Error() != "the correction is out of range" || got != (Correction{}) {
+		t.Errorf("a tiny saved color: got %+v, %v, want out of range", got, err)
+	}
+}
